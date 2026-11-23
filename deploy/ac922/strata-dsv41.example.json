@@ -1,0 +1,40 @@
+{
+ "exe": "/home/cloud/nvme/strata-dsf-latest/build-dsv41/strata-dsv41",
+ "args": [
+  "--pack",
+  "/home/cloud/nvme/strata-models/DeepSeek-V4.1-Flash-1017/pack",
+  "--gpus",
+  "0,1,2,3,4,5",
+  "--max-context",
+  "1048576",
+  "--eos",
+  "1",
+  "--vision",
+  "on",
+  "--dspark",
+  "auto",
+  "--dspark-conf",
+  "0.65"
+ ],
+ "cwd": "/home/cloud/nvme/strata-dsf-latest",
+ "tokenizer": "/home/cloud/nvme/strata-models/DeepSeek-V4.1-Flash-1017/pack/tokenizer",
+ "model_name": "deepseek-v4.1-flash",
+ "arch": "deepseek41",
+ "log": "/home/cloud/nvme/strata-dsf-latest/strata-dsv41.log",
+ "lib_dirs": [
+  "/usr/local/cuda-12.4/lib64"
+ ],
+ "port": 8080,
+ "engine_ready_s": 3600,
+ "gpu": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "gpus_asked": true,
+ "host": "0.0.0.0",
+ "api_key": "REPLACE_WITH_YOUR_API_KEY"
+}
