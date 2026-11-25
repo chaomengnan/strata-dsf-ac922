@@ -36,5 +36,11 @@
  ],
  "gpus_asked": true,
  "host": "0.0.0.0",
- "api_key": "REPLACE_WITH_YOUR_API_KEY"
+ "api_key": "REPLACE_WITH_YOUR_API_KEY",
+ "billing": {
+  "currency": "CNY",
+  "input_cache_hit_per_million": 0.04,
+  "input_cache_miss_per_million": 2.0,
+  "output_per_million": 8.0
+ }
 }

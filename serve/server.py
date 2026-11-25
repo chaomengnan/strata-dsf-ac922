@@ -4720,6 +4720,29 @@ def slot_save_dir(value, base: str | None = None) -> str:
         raise ValueError(f"slot_save_path {path} is not a directory")
     return path
 
+DEFAULT_BILLING = {
+    "currency": "CNY",
+    "input_cache_hit_per_million": 0.04,
+    "input_cache_miss_per_million": 2.0,
+    "output_per_million": 8.0,
+}
+
+
+def billing_from_config(raw) -> dict:
+    """The run config's "billing" block over the defaults; bad values keep their default."""
+    out = dict(DEFAULT_BILLING)
+    if not isinstance(raw, dict):
+        return out
+    currency = raw.get("currency")
+    if isinstance(currency, str) and currency.strip():
+        out["currency"] = currency.strip()[:12]
+    for key in ("input_cache_hit_per_million", "input_cache_miss_per_million", "output_per_million"):
+        value = raw.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            out[key] = float(value)
+    return out
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -4780,6 +4803,7 @@ class Service:
         # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
+        self.billing = dict(DEFAULT_BILLING)   # the config's billing rates (Monitor tab)
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -5608,6 +5632,18 @@ class Service:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
+            b = dict(getattr(self, "billing", None) or DEFAULT_BILLING)
+            cached = max(0, int(totals.get("reused") or 0))
+            prompt = max(0, int(totals.get("prompt_tokens") or 0))
+            miss = max(0, prompt - cached)
+            out = max(0, int(totals.get("output_tokens") or 0))
+            input_cost = (cached / 1e6) * b["input_cache_hit_per_million"] + (miss / 1e6) * b["input_cache_miss_per_million"]
+            output_cost = (out / 1e6) * b["output_per_million"]
+            totals["input_tokens"] = prompt
+            totals["input_cached_tokens"] = cached
+            totals["input_miss_tokens"] = miss
+            totals["billing"] = {**b, "input_cost": round(input_cost, 6), "output_cost": round(output_cost, 6),
+                                 "total_cost": round(input_cost + output_cost, 6)}
         now = time.time()
         progress = getattr(self.engine, "progress", None)
         if s.get("busy") and s.get("first_token") is None:
@@ -10276,6 +10312,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
+    svc.billing = billing_from_config(cfg.get("billing"))
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

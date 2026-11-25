@@ -54,3 +54,28 @@ lane (51.6 GB).
 Compared with engine 0.1.54 on the same prompts: decode is within run-to-run
 noise (+3% on average), short-context prefill is faster; see the project report
 `性能测试报告-DeepSeek-V4.1-Flash-Strata-0.1.59.md`.
+
+
+## Token usage and cost (Monitor tab)
+
+The server counts, since it started:
+
+- input tokens, split into **cache hit** (reused prompt tokens) and **cache miss** (the rest),
+- output tokens, **including the thinking tokens** the model writes before the answer.
+
+The Monitor tab shows them in a separate **Token usage & cost** card, with the input,
+output and total cost and the rates in use.
+
+Rates live in the run config, under `billing`:
+
+```json
+"billing": {
+  "currency": "CNY",
+  "input_cache_hit_per_million": 0.04,
+  "input_cache_miss_per_million": 2.0,
+  "output_per_million": 8.0
+}
+```
+
+Edit them and restart the server; the defaults above apply when the block or a key is
+missing. The cost is `hit/1e6*hit_rate + miss/1e6*miss_rate + output/1e6*output_rate`.

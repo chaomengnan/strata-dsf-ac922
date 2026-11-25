@@ -413,6 +413,29 @@ function renderTotals(t) {
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
          `${fmt(t.output_tokens)} written${oSpeed}`;
 }
+function money(x) { return `\u00a5 ${Number(x || 0).toFixed(4)}`; }
+
+function renderUsage(t) {
+  const grid = $("usage-grid");
+  if (!grid) return;
+  const b = (t && t.billing) || null;
+  const cell = (label, value, cls) =>
+    `<div class="usage-cell ${cls || ""}"><span>${label}</span><b>${value}</b></div>`;
+  grid.innerHTML = [
+    cell("输入 tokens", fmt(t && t.input_tokens || 0)),
+    cell("缓存命中", fmt(t && t.input_cached_tokens || 0)),
+    cell("缓存未命中", fmt(t && t.input_miss_tokens || 0)),
+    cell("输出（含思考）", fmt(t && t.output_tokens || 0)),
+    cell("输入费用", b ? money(b.input_cost) : "\u2014", "cost"),
+    cell("输出费用", b ? money(b.output_cost) : "\u2014", "cost"),
+    cell("总费用", b ? money(b.total_cost) : "\u2014", "cost total"),
+  ].join("");
+  $("usage-since").textContent = t && t.since ? `since ${new Date(t.since * 1000).toLocaleString()}` : "";
+  $("usage-rates").textContent = b
+    ? `计费（每百万 tokens）：输入命中 \u00a5${b.input_cache_hit_per_million} · 输入未命中 \u00a5${b.input_cache_miss_per_million} · 输出 \u00a5${b.output_per_million} · ${b.currency}`
+    : "";
+}
+
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
@@ -558,6 +581,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
+  renderUsage(totals);
 }
 
 function facts(el, rows) {
