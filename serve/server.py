@@ -4804,6 +4804,10 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.billing = dict(DEFAULT_BILLING)   # the config's billing rates (Monitor tab)
+        # persisted per-request usage (last 31 days): the billing card's 7/30-day windows survive restarts
+        self.usage_log = None
+        self.usage_records: list[dict] = []
+        self.usage_lock = threading.Lock()
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -5623,6 +5627,106 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
+    def load_usage(self):
+        """Load the persisted per-request usage (last 31 days) from self.usage_log."""
+        path = self.usage_log
+        if not path or not os.path.exists(path):
+            return
+        cutoff = time.time() - 31 * 86400
+        records, dropped = [], 0
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                        ts = float(r["ts"])
+                        prompt = int(r.get("prompt") or 0)
+                        cached = int(r.get("cached") or 0)
+                        output = int(r.get("output") or 0)
+                        in_cost = float(r.get("in_cost") or 0.0)
+                        out_cost = float(r.get("out_cost") or 0.0)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    if not math.isfinite(ts) or ts < cutoff:
+                        dropped += 1
+                        continue
+                    prompt = max(0, prompt)
+                    records.append({"ts": ts, "prompt": prompt, "cached": min(max(0, cached), prompt),
+                                    "output": max(0, output),
+                                    "in_cost": max(0.0, in_cost) if math.isfinite(in_cost) else 0.0,
+                                    "out_cost": max(0.0, out_cost) if math.isfinite(out_cost) else 0.0})
+        except OSError as exc:
+            print(f"[strata] usage: cannot read {path}: {exc}", flush=True)
+            return
+        kept = records[-200000:]
+        self.usage_records = kept
+        if dropped or len(kept) != len(records):
+            self._rewrite_usage_log()
+        print(f"[strata] usage: loaded {len(kept)} requests from {path}", flush=True)
+
+    def _rewrite_usage_log(self):
+        path = self.usage_log
+        if not path:
+            return
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                for r in self.usage_records:
+                    fh.write(json.dumps(r, separators=(",", ":")) + "\n")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def record_usage(self, prompt: int, cached: int, output: int) -> None:
+        """One completed request: price it with the current rates and keep it for the 7/30-day windows."""
+        b = self.billing
+        prompt = max(0, int(prompt))
+        cached = min(max(0, int(cached)), prompt)
+        miss = prompt - cached
+        output = max(0, int(output))
+        rec = {"ts": round(time.time(), 3), "prompt": prompt, "cached": cached, "output": output,
+               "in_cost": round(cached / 1e6 * b["input_cache_hit_per_million"]
+                                + miss / 1e6 * b["input_cache_miss_per_million"], 6),
+               "out_cost": round(output / 1e6 * b["output_per_million"], 6)}
+        with self.usage_lock:
+            self.usage_records.append(rec)
+            if len(self.usage_records) % 256 == 0:
+                cutoff = time.time() - 31 * 86400
+                self.usage_records = [r for r in self.usage_records if r["ts"] >= cutoff]
+                self._rewrite_usage_log()
+                return
+            path = self.usage_log
+            if not path:
+                return
+            try:
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            except OSError as exc:
+                if not getattr(self, "_usage_write_warned", False):
+                    self._usage_write_warned = True
+                    print(f"[strata] usage: cannot append to {path}: {exc}", flush=True)
+
+    def usage_window(self, days: int) -> dict:
+        """Tokens and cost of the last `days` days (rolling), from the persisted records."""
+        cutoff = time.time() - days * 86400
+        with self.usage_lock:
+            recs = [r for r in self.usage_records if r["ts"] >= cutoff]
+        prompt = sum(r["prompt"] for r in recs)
+        cached = sum(r["cached"] for r in recs)
+        output = sum(r["output"] for r in recs)
+        in_cost = sum(r["in_cost"] for r in recs)
+        out_cost = sum(r["out_cost"] for r in recs)
+        return {"days": days, "requests": len(recs), "input_tokens": prompt, "cached_tokens": cached,
+                "miss_tokens": max(0, prompt - cached), "output_tokens": output,
+                "input_cost": round(in_cost, 6), "output_cost": round(out_cost, 6),
+                "total_cost": round(in_cost + out_cost, 6)}
+
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -5687,7 +5791,9 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        usage = {"7d": self.usage_window(7), "30d": self.usage_window(30)}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+                "usage": usage,
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
@@ -6651,6 +6757,7 @@ class Service:
                                 t["prompt_tokens"] += seen
                                 t["reused"] += last.get("reused") or 0
                                 t["output_tokens"] += n
+                                self.record_usage(seen, last.get("reused") or 0, n)
                                 t["prompt_ms"] += last.get("prompt_ms") or 0.0
                                 t["decode_ms"] += last.get("decode_ms") or 0.0
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
@@ -10313,6 +10420,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
     svc.billing = billing_from_config(cfg.get("billing"))
+    usage_log = cfg.get("usage_log")
+    if not isinstance(usage_log, str) or not usage_log.strip():
+        usage_log = "usage-tokens.jsonl"
+    if not os.path.isabs(usage_log):
+        usage_log = os.path.join(os.path.dirname(os.path.abspath(a.config)) if a.config else os.getcwd(), usage_log)
+    svc.usage_log = usage_log
+    svc.load_usage()
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

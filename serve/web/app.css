@@ -351,3 +351,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .usage-cell.cost b { font-size: 16px; color: var(--st-accent-text); }
 .usage-cell.cost.total b { font-size: 20px; }
 .usage-rates { margin: 0; }
+
+.usage-tabs { display: flex; gap: 6px; }
+.usage-tabs .st-btn { padding: 4px 10px; font-size: 12px; }
+.usage-tabs .st-btn.on { background: var(--st-accent-tint); color: var(--st-accent-text); border-color: transparent; }

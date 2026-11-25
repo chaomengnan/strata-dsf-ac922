@@ -104,3 +104,7 @@ node_modules/
 
 # AC922 runtime launcher (the copy under deploy/ac922 is tracked)
 /start-dsv41.sh
+
+# runtime usage data (7/30-day billing windows)
+/usage-tokens.jsonl
+/usage-tokens.jsonl.tmp

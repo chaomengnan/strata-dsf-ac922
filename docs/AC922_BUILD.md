@@ -79,3 +79,12 @@ Rates live in the run config, under `billing`:
 
 Edit them and restart the server; the defaults above apply when the block or a key is
 missing. The cost is `hit/1e6*hit_rate + miss/1e6*miss_rate + output/1e6*output_rate`.
+
+
+### Persistence and windows
+
+Every completed request is appended to `usage-tokens.jsonl` next to the run config
+(override with `"usage_log": "path"`). The Monitor's card has **最近 7 天 / 最近 30 天**
+(30 days by default); records older than 31 days are dropped at startup. Each record keeps
+the cost computed with the rates in force when the request finished, so changing the
+rates affects new requests only.

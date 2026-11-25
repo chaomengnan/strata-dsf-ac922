@@ -170,7 +170,12 @@
       </div>
 
       <div class="st-card usage-card" id="usage-card">
-        <div class="req-head"><span class="card-title">Token usage &amp; cost</span><span class="muted small" id="usage-since"></span></div>
+        <div class="req-head"><span class="card-title">Token usage &amp; cost</span>
+          <span class="usage-tabs">
+            <button class="st-btn st-btn--secondary" type="button" data-usage-days="7">最近 7 天</button>
+            <button class="st-btn st-btn--secondary on" type="button" data-usage-days="30">最近 30 天</button>
+          </span>
+        </div>
         <div class="usage-grid" id="usage-grid"></div>
         <p class="muted small usage-rates" id="usage-rates"></p>
       </div>

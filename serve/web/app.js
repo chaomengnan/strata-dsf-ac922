@@ -366,7 +366,7 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.usage);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -413,30 +413,38 @@ function renderTotals(t) {
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
          `${fmt(t.output_tokens)} written${oSpeed}`;
 }
+let usageDays = (() => { const v = Number(store.get("usageDays", 30)); return v === 7 ? 7 : 30; })();
+let lastUsage = null, lastTotals = null;
+
 function money(x) { return `\u00a5 ${Number(x || 0).toFixed(4)}`; }
 
-function renderUsage(t) {
+function renderUsage(usage, totals) {
   const grid = $("usage-grid");
   if (!grid) return;
-  const b = (t && t.billing) || null;
+  const w = (usage && usage[`${usageDays}d`]) || null;
+  const b = (totals && totals.billing) || null;
+  const pick = (k) => (w ? w[k] || 0 : 0);
   const cell = (label, value, cls) =>
     `<div class="usage-cell ${cls || ""}"><span>${label}</span><b>${value}</b></div>`;
   grid.innerHTML = [
-    cell("输入 tokens", fmt(t && t.input_tokens || 0)),
-    cell("缓存命中", fmt(t && t.input_cached_tokens || 0)),
-    cell("缓存未命中", fmt(t && t.input_miss_tokens || 0)),
-    cell("输出（含思考）", fmt(t && t.output_tokens || 0)),
-    cell("输入费用", b ? money(b.input_cost) : "\u2014", "cost"),
-    cell("输出费用", b ? money(b.output_cost) : "\u2014", "cost"),
-    cell("总费用", b ? money(b.total_cost) : "\u2014", "cost total"),
+    cell("请求数", fmt(pick("requests"))),
+    cell("输入 tokens", fmt(pick("input_tokens"))),
+    cell("缓存命中", fmt(pick("cached_tokens"))),
+    cell("缓存未命中", fmt(pick("miss_tokens"))),
+    cell("输出（含思考）", fmt(pick("output_tokens"))),
+    cell("输入费用", w ? money(w.input_cost) : "\u2014", "cost"),
+    cell("输出费用", w ? money(w.output_cost) : "\u2014", "cost"),
+    cell("总费用", w ? money(w.total_cost) : "\u2014", "cost total"),
   ].join("");
-  $("usage-since").textContent = t && t.since ? `since ${new Date(t.since * 1000).toLocaleString()}` : "";
+  for (const btn of document.querySelectorAll("[data-usage-days]")) {
+    btn.classList.toggle("on", Number(btn.dataset.usageDays) === usageDays);
+  }
   $("usage-rates").textContent = b
-    ? `计费（每百万 tokens）：输入命中 \u00a5${b.input_cache_hit_per_million} · 输入未命中 \u00a5${b.input_cache_miss_per_million} · 输出 \u00a5${b.output_per_million} · ${b.currency}`
+    ? `最近 ${usageDays} 天 · 计费（每百万 tokens）：输入命中 \u00a5${b.input_cache_hit_per_million} · 输入未命中 \u00a5${b.input_cache_miss_per_million} · 输出 \u00a5${b.output_per_million} · ${b.currency}`
     : "";
 }
 
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, usage) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
@@ -581,7 +589,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
-  renderUsage(totals);
+  lastUsage = usage; lastTotals = totals;
+  renderUsage(usage, totals);
 }
 
 function facts(el, rows) {
@@ -624,6 +633,14 @@ function renderAbout(eng, hw, st) {
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-copy]");
   if (b) copyText(b.dataset.copy, b);
+});
+
+document.addEventListener("click", (ev) => {
+  const windowBtn = ev.target.closest("[data-usage-days]");
+  if (!windowBtn) return;
+  usageDays = Number(windowBtn.dataset.usageDays) === 7 ? 7 : 30;
+  store.set("usageDays", usageDays);
+  renderUsage(lastUsage, lastTotals);
 });
 $("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics) render(lastMetrics); });
 
