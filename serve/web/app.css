@@ -355,3 +355,48 @@ main { flex: 1; min-height: 0; display: flex; }
 .usage-tabs { display: flex; gap: 6px; }
 .usage-tabs .st-btn { padding: 4px 10px; font-size: 12px; }
 .usage-tabs .st-btn.on { background: var(--st-accent-tint); color: var(--st-accent-text); border-color: transparent; }
+
+/* ---------------------------------------------------------------- token dashboard */
+.token-dash { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 12px; }
+.td-head { display: flex; align-items: baseline; justify-content: space-between; }
+.td-title { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: #6b7280; font-weight: 600; }
+.td-clock { font-size: 12px; color: #94a3b8; font-variant-numeric: tabular-nums; }
+.td-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.td-kpi { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 12px; padding: 12px 14px; }
+.td-kpi--all { background: #eff6ff; border-color: #bfdbfe; }
+.td-kpi-label { font-size: 12px; color: #64748b; }
+.td-kpi-num { font-size: 28px; font-weight: 700; color: #0f172a; letter-spacing: -.02em; line-height: 1.15; margin: 2px 0; }
+.td-kpi-sub { font-size: 12px; color: #94a3b8; }
+.td-kpi-bar { height: 4px; background: #e5e7eb; border-radius: 2px; overflow: hidden; margin-top: 10px; }
+.td-kpi-bar i { display: block; height: 100%; background: #3b82f6; border-radius: 2px; }
+.td-status { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+             background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 999px; padding: 8px 14px; }
+.td-status-bits { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 12px; color: #64748b; }
+.td-status-bits b { color: #0f172a; font-weight: 600; }
+.td-model { font-weight: 700; color: #0f172a; }
+.td-badge { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: #e2e8f0; color: #475569; }
+.td-badge.on { background: #dbeafe; color: #1d4ed8; }
+.td-since { font-size: 12px; color: #64748b; }
+.td-since b { color: #0f172a; }
+.td-charts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.td-chart { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 10px 12px; }
+.td-chart-head { display: flex; justify-content: space-between; font-size: 12px; color: #64748b; margin-bottom: 8px; }
+.td-peak { color: #0f172a; font-weight: 600; }
+.td-bars { display: flex; align-items: flex-end; gap: 4px; height: 150px; }
+.td-col { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; height: 100%; }
+.td-stack { flex: 1; width: 100%; display: flex; flex-direction: column; justify-content: flex-end; min-height: 0; }
+.td-in { display: block; width: 100%; background: #3b82f6; }
+.td-out { display: block; width: 100%; background: #f59e0b; border-radius: 2px 2px 0 0; }
+.td-x { font-size: 10px; color: #94a3b8; height: 14px; margin-top: 2px; white-space: nowrap; }
+@media (max-width: 900px) { .td-kpis { grid-template-columns: repeat(2, 1fr); } .td-charts { grid-template-columns: 1fr; } }
+
+/* the token dashboard sits first in the Monitor tab */
+.token-dash { order: -1; }
+
+
+/* billing block under the token dashboard */
+.td-billing { margin-top: 2px; padding-top: 12px; border-top: 1px solid #e5e7eb; }
+.td-billing .req-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+
+.td-billing .usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 12px 0 8px; }
+

@@ -5727,6 +5727,52 @@ class Service:
                 "input_cost": round(in_cost, 6), "output_cost": round(out_cost, 6),
                 "total_cost": round(in_cost + out_cost, 6)}
 
+    def dashboard(self) -> dict:
+        """The Token dashboard: today / week / 30 days / all, and the 14-day and 24-hour series."""
+        now = time.time()
+        lt = time.localtime(now)
+        midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+        week_start = midnight - lt.tm_wday * 86400
+        month_start = now - 30 * 86400
+        day0 = midnight - 13 * 86400
+        hour0 = (int(now // 3600) * 3600) - 23 * 3600
+        days = [{"d": time.strftime("%m/%d", time.localtime(day0 + i * 86400)), "in": 0, "out": 0, "req": 0}
+                for i in range(14)]
+        hours = [{"h": time.strftime("%H", time.localtime(hour0 + i * 3600)), "in": 0, "out": 0, "req": 0}
+                 for i in range(24)]
+        k = {key: [0, 0, 0] for key in ("day", "week", "month", "all")}   # tokens, requests, output
+        with self.usage_lock:
+            recs = list(self.usage_records)
+        for r in recs:
+            ts = r["ts"]
+            inp = r["prompt"]
+            out = r["output"]
+            tok = inp + out
+            for key, cut in (("day", midnight), ("week", week_start), ("month", month_start)):
+                if ts >= cut:
+                    k[key][0] += tok
+                    k[key][1] += 1
+                    k[key][2] += out
+            k["all"][0] += tok
+            k["all"][1] += 1
+            k["all"][2] += out
+            if ts >= day0:
+                idx = int((ts - day0) // 86400)
+                if 0 <= idx < 14:
+                    days[idx]["in"] += inp
+                    days[idx]["out"] += out
+                    days[idx]["req"] += 1
+            if ts >= hour0:
+                idx = int((ts - hour0) // 3600)
+                if 0 <= idx < 24:
+                    hours[idx]["in"] += inp
+                    hours[idx]["out"] += out
+                    hours[idx]["req"] += 1
+        return {"kpi": {key: {"tokens": v[0], "requests": v[1], "output": v[2]} for key, v in k.items()},
+                "days": days, "hours": hours,
+                "peak14": max((x["in"] + x["out"] for x in days), default=0),
+                "peak24": max((x["in"] + x["out"] for x in hours), default=0)}
+
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -5793,7 +5839,7 @@ class Service:
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         usage = {"7d": self.usage_window(7), "30d": self.usage_window(30)}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
-                "usage": usage,
+                "usage": usage, "dash": self.dashboard(),
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":

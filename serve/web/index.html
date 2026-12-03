@@ -169,15 +169,34 @@
         </div>
       </div>
 
-      <div class="st-card usage-card" id="usage-card">
-        <div class="req-head"><span class="card-title">Token usage &amp; cost</span>
-          <span class="usage-tabs">
-            <button class="st-btn st-btn--secondary" type="button" data-usage-days="7">最近 7 天</button>
-            <button class="st-btn st-btn--secondary on" type="button" data-usage-days="30">最近 30 天</button>
-          </span>
+      <div class="st-card token-dash" id="token-dash">
+        <div class="td-head">
+          <span class="td-title">服务 · TOKEN</span>
+          <span class="td-clock" id="td-clock">—</span>
         </div>
-        <div class="usage-grid" id="usage-grid"></div>
-        <p class="muted small usage-rates" id="usage-rates"></p>
+        <div class="td-kpis" id="td-kpis"></div>
+        <div class="td-status" id="td-status"></div>
+        <div class="td-charts">
+          <div class="td-chart">
+            <div class="td-chart-head"><span>近 14 天</span><span class="td-peak" id="td-peak14"></span></div>
+            <div class="td-bars" id="td-14"></div>
+          </div>
+          <div class="td-chart">
+            <div class="td-chart-head"><span>近 24 小时</span><span class="td-peak" id="td-peak24"></span></div>
+            <div class="td-bars" id="td-24"></div>
+          </div>
+        </div>
+        <div class="td-billing">
+          <div class="req-head">
+            <span class="card-title">Token usage &amp; cost</span>
+            <span class="usage-tabs">
+              <button class="st-btn st-btn--secondary" type="button" data-usage-days="7">最近 7 天</button>
+              <button class="st-btn st-btn--secondary on" type="button" data-usage-days="30">最近 30 天</button>
+            </span>
+          </div>
+          <div class="usage-grid" id="usage-grid"></div>
+          <p class="muted small usage-rates" id="usage-rates"></p>
+        </div>
       </div>
 
       <div class="st-card cc-card" id="cc-card">

@@ -366,7 +366,7 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.usage);
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.usage, m.dash);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -416,6 +416,88 @@ function renderTotals(t) {
 let usageDays = (() => { const v = Number(store.get("usageDays", 30)); return v === 7 ? 7 : 30; })();
 let lastUsage = null, lastTotals = null;
 
+function fmtCn(n) {
+  n = Number(n) || 0;
+  if (n >= 1e8) return `${(n / 1e8).toFixed(2)}亿`;
+  if (n >= 1e4) return `${(n / 1e4).toFixed(n >= 1e6 ? 0 : 1)}万`;
+  return fmt(n);
+}
+
+function fmtCtx(n) {
+  n = Number(n) || 0;
+  if (n >= 1048576) return `${(n / 1048576).toFixed(0)}M`;
+  if (n >= 1024) return `${Math.round(n / 1024)}K`;
+  return String(n);
+}
+
+function renderDash(dash, eng, live, totals, last, usage) {
+  const clock = $("td-clock");
+  if (clock) clock.textContent = `运行 · 令牌 直采 ${new Date().toLocaleTimeString()}`;
+  if (!dash || !$("td-kpis")) return;
+  const kpi = dash.kpi || {};
+  const all = kpi.all || { tokens: 0, requests: 0 };
+  const cards = [["今天", "day"], ["本周", "week"], ["近 30 天", "month"], ["累计", "all"]];
+  $("td-kpis").innerHTML = cards.map(([label, key], i) => {
+    const v = kpi[key] || { tokens: 0, requests: 0 };
+    const pct = all.tokens ? Math.max(2, Math.min(100, (100 * v.tokens) / all.tokens)) : 2;
+    return `<div class="td-kpi${i === 3 ? " td-kpi--all" : ""}">
+      <div class="td-kpi-label">${label}</div>
+      <div class="td-kpi-num">${fmtCn(v.tokens)}</div>
+      <div class="td-kpi-sub">请求 ${fmt(v.requests)} 次</div>
+      <div class="td-kpi-bar"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }).join("");
+
+  const st = live || {};
+  const stateMap = { generating: "生成中", reading: "读取中", queued: "排队中", idle: "空闲", unloaded: "未加载" };
+  const state = stateMap[st.state] || st.state || "—";
+  const ctx = eng && eng.max_context ? fmtCtx(eng.max_context) : "—";
+  const running = st.running != null ? st.running : (st.state === "generating" ? 1 : 0);
+  const waiting = st.queued != null ? st.queued : (st.waiting || 0);
+  const hit = usage && usage["30d"] && usage["30d"].input_tokens
+    ? (100 * usage["30d"].cached_tokens) / usage["30d"].input_tokens
+    : (totals && totals.prompt_tokens ? (100 * (totals.reused || 0)) / totals.prompt_tokens : null);
+  const kv = last && last.prompt_tokens && eng && eng.max_context ? (100 * last.prompt_tokens) / eng.max_context : null;
+  const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > 0 ? totals.output_tokens / (totals.decode_ms / 1000) : null;
+  const readTok = totals ? (totals.prompt_tokens || 0) - (totals.reused || 0) : 0;
+  const avgPrefill = totals && totals.prompt_ms > 0 && readTok > 0 ? readTok / (totals.prompt_ms / 1000) : null;
+  const decode = st.state === "generating" && st.tok_s ? st.tok_s : avgDecode;
+  const prefill = st.prefill_tok_s_mean || avgPrefill;
+  const bits = [
+    `<span class="td-model">${(eng && eng.model) || "—"}</span>`,
+    `<span class="td-badge ${st.state === "generating" ? "on" : ""}">${state}</span>`,
+    `<span>上下文 <b>${ctx}</b></span>`,
+    `<span>运行 <b>${fmt(running)}</b></span>`,
+    `<span>等待 <b>${fmt(waiting)}</b></span>`,
+    `<span>缓存命中 <b>${hit == null ? "—" : `${fmt(hit, 1)}%`}</b></span>`,
+    `<span>KV <b>${kv == null ? "—" : `${fmt(kv, 1)}%`}</b></span>`,
+    `<span>解码 <b>${decode == null ? "—" : `${fmt(decode, 1)} tok/s`}</b></span>`,
+    `<span>提问 <b>${prefill == null ? "—" : `${fmt(prefill)} tok/s`}</b></span>`,
+    `<span>请求 <b>${fmt((kpi.day || {}).requests || 0)}</b></span>`,
+  ];
+  const since = totals
+    ? `<span class="td-since">自启动 <b>${fmtCn(totals.prompt_tokens || 0)}</b> prompt · <b>${fmtCn(totals.output_tokens || 0)}</b> 输出</span>`
+    : "";
+  $("td-status").innerHTML = `<div class="td-status-bits">${bits.join("")}</div>${since}`;
+
+  const bars = (el, rows, labEvery) => {
+    if (!el) return;
+    const peak = Math.max(1, ...rows.map((r) => (r.in || 0) + (r.out || 0)));
+    el.innerHTML = rows.map((r, i) => {
+      const hi = (100 * (r.in || 0)) / peak;
+      const ho = (r.out || 0) > 0 ? Math.max(1.2, (100 * (r.out || 0)) / peak) : 0;
+      const label = (i % labEvery === 0 || i === rows.length - 1) ? (r.d || r.h) : "";
+      return `<div class="td-col" title="${r.d || r.h}: ${fmt(r.in)} 输入 + ${fmt(r.out)} 输出 · ${fmt(r.req)} 请求">
+        <div class="td-stack"><i class="td-out" style="height:${ho}%"></i><i class="td-in" style="height:${hi}%"></i></div>
+        <span class="td-x">${label}</span></div>`;
+    }).join("");
+  };
+  bars($("td-14"), dash.days || [], 2);
+  bars($("td-24"), dash.hours || [], 3);
+  if ($("td-peak14")) $("td-peak14").textContent = `峰值 ${fmtCn(dash.peak14 || 0)}`;
+  if ($("td-peak24")) $("td-peak24").textContent = `峰值 ${fmtCn(dash.peak24 || 0)}`;
+}
+
 function money(x) { return `\u00a5 ${Number(x || 0).toFixed(4)}`; }
 
 function renderUsage(usage, totals) {
@@ -444,7 +526,7 @@ function renderUsage(usage, totals) {
     : "";
 }
 
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, usage) {
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, usage, dash) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
@@ -590,6 +672,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, usage
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
   lastUsage = usage; lastTotals = totals;
+  renderDash(dash, eng, live, totals, last, usage);
   renderUsage(usage, totals);
 }
 
