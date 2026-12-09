@@ -88,12 +88,16 @@ __device__ __forceinline__ void load_tab(uint32_t* tab) {
     }
 }
 
+// (read-only: the weights and the tables are never written by these kernels, so ld.global.nc is safe and keeps the
+// loads out of the strongly ordered, L1-bypassing path a plain dereference of an aliasing-capable pointer takes)
 __device__ __forceinline__ uint32_t ld2(const uint8_t* p) {   // 4 bytes from a 2-byte aligned address
     const uint16_t* q = (const uint16_t*) p;
-    return (uint32_t) q[0] | ((uint32_t) q[1] << 16);
+    return (uint32_t) __ldg(q) | ((uint32_t) __ldg(q + 1) << 16);
 }
-__device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return *(const uint32_t*) p; }
-__device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half(*(const uint16_t*) p)); }
+__device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return __ldg((const uint32_t*) p); }
+__device__ __forceinline__ float h2f(const uint8_t* p) {
+    return __half2float(__ushort_as_half(__ldg((const uint16_t*) p)));
+}
 // 7 sign bits (bits 0..6 of v) -> the 8 signs, bit 7 their parity (ggml's ksigns_iq2xs)
 __device__ __forceinline__ uint32_t ksigns8(uint32_t v) {
     v &= 127u;
@@ -106,6 +110,21 @@ __device__ __forceinline__ int sgn4(uint32_t g, uint32_t b) {
     const uint32_t lo = (((b & 15u) * 0x10204080u) & 0x80808080u) >> 7;
     return (int) ((g ^ (lo * 255u)) + lo);
 }
+// A 128-bit read-only load of an address known 16-byte aligned (the int8 activation rows: b.k and kb * 32 are
+// multiples of 32).  The compiler cannot prove the alignment of a cast from int8_t*, so it splits *(const int4*)p
+// into eight 32-bit loads plus their address arithmetic on every sub-block: on Volta that is a third of the GEMV's
+// instructions.  ld.global.nc.v4.u32 is one instruction and one 128-bit sector per lane.
+__device__ __forceinline__ int4 ldg128(const void* p) {
+    int4 v;
+#if defined(STRATA_USE_HIP)
+    v = __ldg((const int4*) p);
+#else
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#endif
+    return v;
+}
+
 __device__ __forceinline__ int2 tab16(uint32_t q4, const uint32_t* t) {   // vecdotq's get_int_from_table_16
     uint32_t tmp[2];
     const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
@@ -926,8 +945,9 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < b.ncol) {
-                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
-                acc[c] = fmaf(b.xd[(size_t) c * nsb + kb], sub_dot<T>(s, xp[0], xp[1]), acc[c]);
+                const int8_t* xp = b.xq + (size_t) c * b.k + (size_t) kb * 32;
+                const int4 xa = ldg128(xp), xb = ldg128(xp + 16);
+                acc[c] = fmaf(b.xd[(size_t) c * nsb + kb], sub_dot<T>(s, xa, xb), acc[c]);
             }
     }
 #pragma unroll
