@@ -1,7 +1,12 @@
 // Strata. A micro-benchmark for the expert GEMV path (ds4_iq.cu's iq::mv): the real kernels, the real block layouts and
 // the shapes of DeepSeek-V4.1-Flash (n_embd 5120, n_ff 2304), timed per launch.  It prints the weight bytes a launch
 // reads and the effective rate, and a checksum of y so an optimised kernel can be compared bit for bit with the old one.
-//   iq_mv_bench [--type 29] [--n 2304] [--k 5120] [--cols 1,4,6] [--iters 50]
+//
+//   iq_mv_bench [--type 29] [--n 2304] [--k 5120] [--cols 1,4,7,8] [--iters 30] [--evict 48] [--jobs 1]
+//
+// --evict MB: write an MB-sized buffer before every timed launch, so the weight stream comes from HBM and not from the
+// 6 MiB L2 (the ABBA cold-cache contract the 1Cat/Volta work uses).  --jobs N: batch N experts in one launch (iq::mv's
+// kMaxJobs), which is what the engine does for experts of one layer.
 #include "../../src/dsv41/ds4_iq.cuh"
 
 #include "strata/dsv41/hip_or_cuda.h"
@@ -28,7 +33,7 @@ static std::vector<uint8_t> make_matrix(int type, int n, int k, unsigned seed) {
     std::vector<uint8_t> v(rb * (size_t) n);
     std::mt19937 rng(seed);
     for (size_t i = 0; i < v.size(); ++i) v[i] = (uint8_t) (rng() & 0xff);
-    const uint16_t dhalf = 0x3C00;   // 1.0h
+    const uint16_t dhalf = 0x3800;   // 0.5h: keeps IQ1_M's nibble scales finite too
     for (size_t r = 0; r < (size_t) n; ++r)
         for (size_t b = 0; b < (size_t) (k / QK); ++b) {
             uint8_t* p = v.data() + r * rb + b * B;
@@ -52,8 +57,8 @@ static void quant_rows(int8_t* q, float* d, int rows, int k, unsigned seed) {
 }
 
 int main(int argc, char** argv) {
-    int type = 29, n = 2304, k = 5120, iters = 50;
-    std::string cols = "1,4,6";
+    int type = 29, n = 2304, k = 5120, iters = 30, jobs = 1, evict_mb = 0;
+    std::string cols = "1,4,7,8";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&] { return std::string(argv[++i]); };
@@ -62,8 +67,10 @@ int main(int argc, char** argv) {
         else if (a == "--k") k = std::atoi(val().c_str());
         else if (a == "--cols") cols = val();
         else if (a == "--iters") iters = std::atoi(val().c_str());
+        else if (a == "--jobs") jobs = std::max(1, std::min(8, std::atoi(val().c_str())));
+        else if (a == "--evict") evict_mb = std::atoi(val().c_str());
     }
-    if (block_bytes(type) == 0 || k % block_values(type) != 0 || k % 256 != 0) {
+    if (block_bytes(type) == 0 || k % block_values(type) != 0 || k % 256 != 0 || n % 8 != 0) {
         std::printf("bad type/size\n");
         return 2;
     }
@@ -87,36 +94,47 @@ int main(int argc, char** argv) {
     CK(hipMemcpy(dxq, xq.data(), xq.size(), hipMemcpyHostToDevice));
     CK(hipMalloc(&dxd, xd.size() * sizeof(float)));
     CK(hipMemcpy(dxd, xd.data(), xd.size() * sizeof(float), hipMemcpyHostToDevice));
-    CK(hipMalloc(&dy, (size_t) maxc * n * sizeof(float)));
+    CK(hipMalloc(&dy, (size_t) maxc * n * jobs * sizeof(float)));
+    uint8_t* dev = nullptr;
+    if (evict_mb > 0) CK(hipMalloc(&dev, (size_t) evict_mb << 20));
 
-    std::printf("type %d (%s) n %d k %d: %.2f MB a launch; %d row bytes; block %d B / %d values\n", type,
-                iq::name(type), n, k, (double) rb * n / 1e6, (int) rb, block_bytes(type), block_values(type));
+    std::printf("type %d (%s) n %d k %d jobs %d: %.2f MB a launch (x%d); %d row bytes; block %d B / %d values%s\n", type,
+                iq::name(type), n, k, jobs, (double) rb * n / 1e6, jobs, (int) rb, block_bytes(type), block_values(type),
+                evict_mb > 0 ? " [cold L2]" : "");
     for (int c : cl) {
-        iq::MvJob j;
-        j.w = dw; j.ld = rb; j.type = type; j.k = k; j.n = n; j.ncol = c;
-        j.xq = dxq; j.xd = dxd; j.y = dy; j.ycs = (size_t) n; j.bias = nullptr; j.alpha = 1.0f;
-        if (!iq::mv(&j, 1, nullptr)) { std::printf("  cols %d: not covered\n", c); continue; }
+        iq::MvJob js[8];
+        for (int j = 0; j < jobs; ++j) {
+            iq::MvJob& jb = js[j];
+            jb.w = dw; jb.ld = rb; jb.type = type; jb.k = k; jb.n = n; jb.ncol = c;
+            jb.xq = dxq; jb.xd = dxd; jb.y = dy + (size_t) j * n; jb.ycs = (size_t) n; jb.bias = nullptr; jb.alpha = 1.0f;
+        }
+        if (!iq::mv(js, jobs, nullptr)) { std::printf("  cols %d: not covered\n", c); continue; }
         CK(hipDeviceSynchronize());
         hipEvent_t e0, e1;
         CK(hipEventCreate(&e0)); CK(hipEventCreate(&e1));
-        float best = 1e30f, tot = 0;
+        std::vector<float> ms;
         for (int it = 0; it < iters; ++it) {
+            if (dev != nullptr) CK(hipMemset(dev, it & 0xff, (size_t) evict_mb << 20));   // evict L2
             CK(hipEventRecord(e0));
-            iq::mv(&j, 1, nullptr);
+            iq::mv(js, jobs, nullptr);
             CK(hipEventRecord(e1));
             CK(hipEventSynchronize(e1));
-            float ms = 0;
-            CK(hipEventElapsedTime(&ms, e0, e1));
-            best = std::min(best, ms);
-            tot += ms;
+            float t = 0;
+            CK(hipEventElapsedTime(&t, e0, e1));
+            ms.push_back(t);
         }
+        std::sort(ms.begin(), ms.end());
+        const float best = ms.front(), med = ms[ms.size() / 2];
+        double tot = 0;
+        for (float v : ms) tot += v;
         std::vector<float> y((size_t) c * n);
         CK(hipMemcpy(y.data(), dy, y.size() * sizeof(float), hipMemcpyDeviceToHost));
         double sum = 0;
         for (float v : y) sum += (double) v;
-        const double bytes = (double) rb * (double) n;
-        std::printf("  cols %2d: best %8.1f us  avg %8.1f us  %6.1f GB/s  checksum %.6e\n", c, best * 1000.0,
-                    (tot / iters) * 1000.0, bytes / (best * 1e-3) / 1e9, sum);
+        const double bytes = (double) rb * (double) n * jobs;
+        std::printf("  cols %2d: best %8.1f us  med %8.1f us  avg %8.1f us  %6.1f GB/s (med %.1f)  checksum %.6e\n", c,
+                    best * 1000.0, med * 1000.0, (tot / iters) * 1000.0, bytes / (best * 1e-3) / 1e9,
+                    bytes / (med * 1e-3) / 1e9, sum);
     }
     return 0;
 }
