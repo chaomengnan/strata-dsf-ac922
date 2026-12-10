@@ -57,7 +57,7 @@ static void quant_rows(int8_t* q, float* d, int rows, int k, unsigned seed) {
 }
 
 int main(int argc, char** argv) {
-    int type = 29, n = 2304, k = 5120, iters = 30, jobs = 1, evict_mb = 0;
+    int type = 29, n = 2304, k = 5120, iters = 30, jobs = 1, evict_mb = 0, cmp = 0;
     std::string cols = "1,4,7,8";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
         else if (a == "--iters") iters = std::atoi(val().c_str());
         else if (a == "--jobs") jobs = std::max(1, std::min(8, std::atoi(val().c_str())));
         else if (a == "--evict") evict_mb = std::atoi(val().c_str());
+        else if (a == "--cmp") cmp = 1;   // compare the dp4a path (STRATA_DS4_MMA=0) with the F16 tensor-core path (=1)
     }
     if (block_bytes(type) == 0 || k % block_values(type) != 0 || k % 256 != 0 || n % 8 != 0) {
         std::printf("bad type/size\n");
@@ -135,6 +136,28 @@ int main(int argc, char** argv) {
         std::printf("  cols %2d: best %8.1f us  med %8.1f us  avg %8.1f us  %6.1f GB/s (med %.1f)  checksum %.6e\n", c,
                     best * 1000.0, med * 1000.0, (tot / iters) * 1000.0, bytes / (best * 1e-3) / 1e9,
                     bytes / (med * 1e-3) / 1e9, sum);
+        if (cmp) {
+            // the same job through the other route, then the relative L2 distance between the two outputs
+            setenv("STRATA_DS4_MMA", "0", 1);
+            iq::mv(js, jobs, nullptr);
+            CK(hipDeviceSynchronize());
+            std::vector<float> y0((size_t) c * n * jobs);
+            CK(hipMemcpy(y0.data(), dy, y0.size() * sizeof(float), hipMemcpyDeviceToHost));
+            setenv("STRATA_DS4_MMA", "1", 1);
+            iq::mv(js, jobs, nullptr);
+            CK(hipDeviceSynchronize());
+            std::vector<float> y1((size_t) c * n * jobs);
+            CK(hipMemcpy(y1.data(), dy, y1.size() * sizeof(float), hipMemcpyDeviceToHost));
+            double num = 0, den = 0, mx = 0;
+            for (size_t i = 0; i < y0.size(); ++i) {
+                const double d = (double) y1[i] - (double) y0[i];
+                num += d * d;
+                den += (double) y0[i] * (double) y0[i];
+                mx = std::max(mx, std::fabs(d));
+            }
+            std::printf("           vs dp4a: rel L2 %.3e  max abs %.3e\n", std::sqrt(num / std::max(den, 1e-30)), mx);
+            setenv("STRATA_DS4_MMA", "0", 1);   // (leave the environment as the caller had it: off in this mode)
+        }
     }
     return 0;
 }
