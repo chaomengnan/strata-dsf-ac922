@@ -627,4 +627,257 @@ private:
     Stats st_;
 };
 
+
+/// A RAM store split into one ExpertStore per exact page-aligned slot size class.  Layers whose expert blobs are
+/// smaller no longer pay for the largest layer's slot padding: the same RAM budget holds more experts.  The public
+/// surface matches ExpertStore (slot handles are encoded class + local slot), so the engine uses it unchanged.
+class ExpertStoreGroup {
+public:
+    using LayerGeo = ExpertStore::LayerGeo;
+    using Policy = ExpertStore::Policy;
+    using Stats = ExpertStore::Stats;
+    using Vis = ExpertStore::Vis;
+    using Cfg = ExpertStore::Cfg;
+    static constexpr size_t kSlack = ExpertStore::kSlack;
+
+    bool init(const Cfg& c, const std::vector<LayerGeo>& layers, const std::vector<os::fd_t>& dfds, const std::vector<os::fd_t>& pfds) {
+        cfg_ = c;
+        nlayers_ = layers.size();
+        layer_store_.assign(nlayers_, -1);
+        // group layers by exact aligned slot bytes
+        std::vector<size_t> slot_sizes;
+        std::vector<std::vector<int>> members;
+        for (size_t l = 0; l < layers.size(); ++l) {
+            const LayerGeo& g = layers[l];
+            if (g.n_exp <= 0 || g.blob == 0) continue;
+            const size_t sb = ((size_t) g.blob + 2 * kSlack + os::kDirectAlign - 1) & ~(size_t) (os::kDirectAlign - 1);
+            int ci = -1;
+            for (size_t k = 0; k < slot_sizes.size(); ++k)
+                if (slot_sizes[k] == sb) { ci = (int) k; break; }
+            if (ci < 0) {
+                slot_sizes.push_back(sb);
+                members.emplace_back();
+                ci = (int) slot_sizes.size() - 1;
+            }
+            members[(size_t) ci].push_back((int) l);
+        }
+        if (slot_sizes.empty() || cfg_.budget_bytes == 0) return false;
+        // total bytes each class can ever hold; proportional budget split, capped, rounding leftovers by slot.
+        const size_t nc = slot_sizes.size();
+        std::vector<double> cap_b(nc, 0.0);
+        double all_cap = 0.0;
+        for (size_t k = 0; k < nc; ++k) {
+            size_t exps = 0;
+            for (int l : members[k]) exps += (size_t) layers[(size_t) l].n_exp;
+            cap_b[k] = (double) exps * (double) slot_sizes[k];
+            all_cap += cap_b[k];
+        }
+        std::vector<size_t> budget(nc, 0), slots(nc, 0);
+        size_t allocated = 0;
+        if (all_cap <= (double) cfg_.budget_bytes) {
+            for (size_t k = 0; k < nc; ++k) {
+                slots[k] = (size_t) (cap_b[k] / (double) slot_sizes[k]);
+                budget[k] = slots[k] * slot_sizes[k];
+                allocated += budget[k];
+            }
+        } else {
+            std::vector<double> frac(nc, 0.0);
+            for (size_t k = 0; k < nc; ++k) {
+                const double share = (double) cfg_.budget_bytes * (cap_b[k] / all_cap);
+                const size_t n = (size_t) (share / (double) slot_sizes[k]);
+                slots[k] = n;
+                budget[k] = n * slot_sizes[k];
+                allocated += budget[k];
+                frac[k] = share / (double) slot_sizes[k] - (double) n;
+            }
+            // hand out the rounding leftovers, largest remainder first, while a slot fits
+            while (cfg_.budget_bytes - allocated >= slot_sizes[0]) {
+                int best = -1;
+                double bf = -1.0;
+                for (size_t k = 0; k < nc; ++k) {
+                    if (allocated + slot_sizes[k] > cfg_.budget_bytes) continue;
+                    const size_t max_slots = (size_t) (cap_b[k] / (double) slot_sizes[k]);
+                    if (slots[k] >= max_slots) continue;
+                    if (frac[k] > bf) { bf = frac[k]; best = (int) k; }
+                }
+                if (best < 0) break;
+                slots[(size_t) best]++;
+                budget[(size_t) best] += slot_sizes[(size_t) best];
+                allocated += slot_sizes[(size_t) best];
+                frac[(size_t) best] = -1.0;
+            }
+        }
+        budget_bytes_ = allocated;
+        sub_geo_.assign(nc, std::vector<LayerGeo>(layers.size()));
+        stores_.resize(nc);
+        const bool allow_map = nc == 1;
+        for (size_t k = 0; k < nc; ++k) {
+            if (slots[k] == 0) {
+                return false;
+            }
+            for (int l : members[k]) {
+                sub_geo_[k][(size_t) l] = layers[(size_t) l];
+                layer_store_[(size_t) l] = (int) k;
+            }
+            Cfg sc = cfg_;
+            sc.budget_bytes = budget[k];
+            if (!allow_map) { sc.map_chunk = nullptr; sc.unmap_chunk = nullptr; }
+            stores_[k] = std::make_unique<ExpertStore>();
+            if (!stores_[k]->init(sc, sub_geo_[k], dfds, pfds)) return false;
+            slots_max_ += stores_[k]->slots_max();
+            slot_bytes_max_ = std::max(slot_bytes_max_, stores_[k]->slot_bytes());
+        }
+        return true;
+    }
+
+    size_t slot_bytes() const { return slot_bytes_max_; }
+    size_t classes() const { return stores_.size(); }
+    size_t budget_bytes() const { return budget_bytes_; }
+    size_t slots_allocated() const { size_t n = 0; for (const auto& s : stores_) n += s->slots_allocated(); return n; }
+    size_t slots_max() const { return slots_max_; }
+    size_t pinned_chunks() const { size_t n = 0; for (const auto& s : stores_) n += s->pinned_chunks(); return n; }
+    const Stats& stats() const {
+        int64_t h = 0, m = 0, pf = 0, pu = 0, pw = 0, ev = 0, br = 0, wn = 0, fl = 0;
+        for (const auto& s : stores_) {
+            const Stats& x = s->stats();
+            h += x.hits.load(); m += x.misses.load(); pf += x.prefetched.load(); pu += x.prefetch_used.load();
+            pw += x.prefetch_wasted.load(); ev += x.evictions.load(); br += x.bytes_read.load();
+            wn += x.wait_ns.load(); fl += x.fails.load();
+        }
+        agg_.hits.store(h); agg_.misses.store(m); agg_.prefetched.store(pf); agg_.prefetch_used.store(pu);
+        agg_.prefetch_wasted.store(pw); agg_.evictions.store(ev); agg_.bytes_read.store(br);
+        agg_.wait_ns.store(wn); agg_.fails.store(fl);
+        return agg_;
+    }
+    double busy_ms() const { double t = 0; for (const auto& s : stores_) t += s->busy_ms(); return t; }
+    void set_pfds(const std::vector<os::fd_t>& pfds) { for (auto& s : stores_) s->set_pfds(pfds); }
+
+    bool covers(int layer) const {
+        if (layer < 0 || layer >= (int) layer_store_.size()) return false;
+        const int c = layer_store_[(size_t) layer];
+        return c >= 0 && stores_[(size_t) c]->covers(layer);
+    }
+    int find(int layer, int e) const {
+        if (layer < 0 || layer >= (int) layer_store_.size()) return -1;
+        const int c = layer_store_[(size_t) layer];
+        if (c < 0) return -1;
+        const int s = stores_[(size_t) c]->find(layer, e);
+        return s < 0 ? -1 : enc(c, s);
+    }
+    const uint8_t* mat(int slot, int r) const { return stores_[(size_t) cls(slot)]->mat(loc(slot), r); }
+    const uint8_t* blob(int slot) const { return stores_[(size_t) cls(slot)]->blob(loc(slot)); }
+    unsigned long long dev_blob(int slot) const { return stores_[(size_t) cls(slot)]->dev_blob(loc(slot)); }
+    int pin_ready(int layer, int e) {
+        if (layer < 0 || layer >= (int) layer_store_.size()) return -1;
+        const int c = layer_store_[(size_t) layer];
+        if (c < 0) return -1;
+        const int s = stores_[(size_t) c]->pin_ready(layer, e);
+        return s < 0 ? -1 : enc(c, s);
+    }
+    bool ensure(int layer, const int* es, int n, std::vector<char>& ok) {
+        if (layer < 0 || layer >= (int) layer_store_.size() || layer_store_[(size_t) layer] < 0) { ok.assign((size_t) n, 0); return false; }
+        return stores_[(size_t) layer_store_[(size_t) layer]]->ensure(layer, es, n, ok);
+    }
+    void begin(int layer, const int* es, int n, std::vector<char>& ok, std::vector<int>& sl) {
+        if (layer < 0 || layer >= (int) layer_store_.size() || layer_store_[(size_t) layer] < 0) {
+            ok.assign((size_t) n, 0); sl.assign((size_t) n, -1); return;
+        }
+        const int c = layer_store_[(size_t) layer];
+        std::vector<int> loc;
+        stores_[(size_t) c]->begin(layer, es, n, ok, loc);
+        sl.resize((size_t) n);
+        for (int i = 0; i < n; ++i) sl[(size_t) i] = loc[(size_t) i] >= 0 ? enc(c, loc[(size_t) i]) : -1;
+    }
+    bool loaded(int s) const { return s >= 0 && stores_[(size_t) cls(s)]->loaded(loc(s)); }
+    bool wait_slots(std::vector<int>& sl, std::vector<char>& ok, int a, int b) {
+        int c = -1;
+        for (int i = a; i < b; ++i) if (sl[(size_t) i] >= 0) { c = cls(sl[(size_t) i]); break; }
+        if (c < 0) return false;
+        std::vector<int> local(sl.size(), -1);
+        for (int i = a; i < b; ++i) if (sl[(size_t) i] >= 0) local[(size_t) i] = loc(sl[(size_t) i]);
+        const bool r = stores_[(size_t) c]->wait_slots(local, ok, a, b);
+        for (int i = a; i < b; ++i) sl[(size_t) i] = local[(size_t) i] >= 0 ? enc(c, local[(size_t) i]) : -1;
+        return r;
+    }
+    void release(int layer, const int* es, int n, const std::vector<char>& ok) {
+        if (layer < 0 || layer >= (int) layer_store_.size() || layer_store_[(size_t) layer] < 0) return;
+        stores_[(size_t) layer_store_[(size_t) layer]]->release(layer, es, n, ok);
+    }
+    void prefetch(int layer, int e) {
+        if (layer < 0 || layer >= (int) layer_store_.size() || layer_store_[(size_t) layer] < 0) return;
+        stores_[(size_t) layer_store_[(size_t) layer]]->prefetch(layer, e);
+    }
+    size_t preload(const std::vector<std::pair<int, int>>& list, size_t leave) {
+        if (stores_.empty()) return 0;
+        std::vector<std::vector<std::pair<int, int>>> per(stores_.size());
+        for (const auto& le : list) {
+            if (le.first < 0 || le.first >= (int) layer_store_.size()) continue;
+            const int c = layer_store_[(size_t) le.first];
+            if (c >= 0) per[(size_t) c].push_back(le);
+        }
+        size_t n = 0;
+        for (size_t c = 0; c < stores_.size(); ++c) {
+            if (per[c].empty()) continue;
+            const size_t lv = (size_t) ((double) leave * (double) stores_[c]->slots_max() / (double) std::max<size_t>(1, slots_max_));
+            n += stores_[c]->preload(per[c], lv);
+        }
+        return n;
+    }
+    uint8_t* put_begin(int layer, int e) {
+        if (layer < 0 || layer >= (int) layer_store_.size() || layer_store_[(size_t) layer] < 0) return nullptr;
+        return stores_[(size_t) layer_store_[(size_t) layer]]->put_begin(layer, e);
+    }
+    void put_done(int layer, int e, bool ok) {
+        if (layer < 0 || layer >= (int) layer_store_.size() || layer_store_[(size_t) layer] < 0) return;
+        stores_[(size_t) layer_store_[(size_t) layer]]->put_done(layer, e, ok);
+    }
+    void cancel_stale(int layer_now) { for (auto& s : stores_) s->cancel_stale(layer_now); }
+    void touch(int layer, int e) {
+        if (layer < 0 || layer >= (int) layer_store_.size() || layer_store_[(size_t) layer] < 0) return;
+        stores_[(size_t) layer_store_[(size_t) layer]]->touch(layer, e);
+    }
+    bool gpu_mapped() const { return stores_.size() == 1 && stores_[0]->gpu_mapped(); }
+    unsigned long long arena_lo() const { return stores_.empty() ? 0ull : stores_[0]->arena_lo(); }
+    unsigned long long arena_hi() const { return stores_.empty() ? 0ull : stores_[0]->arena_hi(); }
+    bool identity_mapped() const { return stores_.size() == 1 && stores_[0]->identity_mapped(); }
+    size_t max_blob() const { return stores_.empty() ? 0 : stores_[0]->max_blob(); }
+    size_t sync(std::vector<Vis>& ev, const std::function<bool(int, int)>& gpu_ok) {
+        size_t n = 0;
+        for (auto& s : stores_) {
+            std::vector<Vis> e2;
+            s->sync(e2, gpu_ok);
+            ev.insert(ev.end(), e2.begin(), e2.end());
+            n += e2.size();
+        }
+        return n;
+    }
+    size_t shrink_chunks(size_t want) {
+        size_t done = 0;
+        for (size_t i = stores_.size(); i-- > 0 && done < want;) {
+            const size_t g = stores_[i]->shrink_chunks(want - done);
+            done += g;
+            shrunk_ += g;
+        }
+        return done;
+    }
+    size_t shrunk() const { return shrunk_; }
+    void unmark(int layer, int e) {
+        if (layer < 0 || layer >= (int) layer_store_.size() || layer_store_[(size_t) layer] < 0) return;
+        stores_[(size_t) layer_store_[(size_t) layer]]->unmark(layer, e);
+    }
+    size_t visible_count() const { size_t n = 0; for (const auto& s : stores_) n += s->visible_count(); return n; }
+
+private:
+    static constexpr int kSlotBits = 22;
+    static constexpr int kSlotMask = (1 << kSlotBits) - 1;
+    static int enc(int c, int s) { return (c << kSlotBits) | s; }
+    static int cls(int s) { return s >> kSlotBits; }
+    static int loc(int s) { return s & kSlotMask; }
+    Cfg cfg_;
+    size_t nlayers_ = 0, slots_max_ = 0, slot_bytes_max_ = 0, budget_bytes_ = 0, shrunk_ = 0;
+    std::vector<int> layer_store_;
+    std::vector<std::vector<LayerGeo>> sub_geo_;
+    std::vector<std::unique_ptr<ExpertStore>> stores_;
+    mutable Stats agg_;
+};
 }  // namespace strata::ds4

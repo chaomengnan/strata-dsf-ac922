@@ -1413,7 +1413,7 @@ struct Model::Impl {
         return v != nullptr ? std::max(0, std::atoi(v)) : 0;
     }();
     // the RAM store (--ssd-cache): the CPU lane's experts in slots a policy owns, read unbuffered (null: off)
-    std::unique_ptr<ExpertStore> store;
+    std::unique_ptr<ExpertStoreGroup> store;
     uint8_t* zc_stage_buf = nullptr;   // device: k staging slots for the store's experts of a decode token
     size_t zc_stride = 0;
     bool zc_copy = true;               // DS4_STORE_STAGE=0: the expert kernels read the arena over PCIe themselves
@@ -6665,7 +6665,7 @@ struct Model::Impl {
         }
         bool direct = true;
         for (os::fd_t f : pk.dfds) direct = direct && f != os::kBadFd;
-        auto st = std::make_unique<ExpertStore>();
+        auto st = std::make_unique<ExpertStoreGroup>();
         if (!st->init(cfg, geo, pk.dfds, pk.pfds)) {
             std::fprintf(stderr, "ds4: --ssd-cache: the store could not start\n");
             return;
@@ -6676,8 +6676,8 @@ struct Model::Impl {
         if (std::getenv("DS4_AHEAD") == nullptr) ahead_mode = 0;
         for (Layer& l : L)
             if (l.il < g.nl && want_zc) l.zc.assign((size_t) l.n_exp, 0);
-        std::fprintf(stderr, "ds4: RAM store: up to %zu slots of %.1f MB (%.1f GB), policy %d, %d reader threads, %s reads\n",
-                     store->slots_max(), store->slot_bytes() / 1e6, store->slots_max() * (double) store->slot_bytes() / 1e9,
+        std::fprintf(stderr, "ds4: RAM store: up to %zu slots in %zu size classes (%.1f GB budget), policy %d, %d reader threads, %s reads\n",
+                     store->slots_max(), store->classes(), store->budget_bytes() / 1e9,
                      (int) cfg.policy, cfg.threads, direct ? "unbuffered" : "BUFFERED (no direct handle)");
         if (want_zc) {
             if (!store->gpu_mapped()) {
@@ -8318,7 +8318,6 @@ struct Model::Impl {
             int rows = 0;
             for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
             const std::vector<float> y0(c_yd.begin(), c_yd.begin() + (size_t) rows * E);
-            const int* saved_ord = ord;
             // (run_steps used ord already for the flow's results; compare by recomputing the same order)
             run_steps();
             const bool bad = std::memcmp(y0.data(), c_yd.data(), y0.size() * 4) != 0;
@@ -8327,7 +8326,6 @@ struct Model::Impl {
             const long long nc = ++calls;
             if (nc % 256 == 0 || bad)
                 std::fprintf(stderr, "ds4: CPU flow check (both): %lld calls, %lld differed\n", nc, diffs.load());
-            (void) saved_ord;
         }
     }
 
@@ -15394,7 +15392,7 @@ void Model::save_profile() const { p_->save_profile(); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
     if (p_->store) {   // (the store keeps its own counters: copied in when asked)
-        const ExpertStore& x = *p_->store;
+        const ExpertStoreGroup& x = *p_->store;
         st.store_hits = x.stats().hits.load();
         st.store_misses = x.stats().misses.load();
         st.store_prefetched = x.stats().prefetched.load();
