@@ -29,6 +29,8 @@ inline void cpu_relax() {
     _mm_pause();
 #elif defined(__x86_64__) || defined(_M_X64)
     __builtin_ia32_pause();
+#elif defined(__powerpc__)
+    __asm__ __volatile__("or 27,27,27" ::: "memory");
 #endif
 }
 
