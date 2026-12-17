@@ -191,9 +191,10 @@ std::vector<std::vector<os::Core>> node_threads() {
     // a hybrid Intel CPU's performance cores (the kernel's cpu_core PMU lists them; its E-cores are cpu_atom's)
     const std::vector<int> pcores = cpu_list(read_file("/sys/devices/cpu_core/cpus"));
     const bool hybrid = !pcores.empty() && !read_file("/sys/devices/cpu_atom/cpus").empty();
-    for (int n = 0; n < 64; ++n) {
+    // (node ids need not be contiguous: POWER9's second socket is node8, with no node1..7 - scan all, skip missing)
+    for (int n = 0; n < 256; ++n) {
         const std::string cl = read_file("/sys/devices/system/node/node" + std::to_string(n) + "/cpulist");
-        if (cl.empty()) break;
+        if (cl.empty()) continue;
         std::vector<os::Core> cores;
         std::vector<int> seen;   // (each core once: by its first sibling)
         for (int c : cpu_list(cl)) {
@@ -3788,10 +3789,22 @@ struct Model::Impl {
             }
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
         calibrate_paths();
-        lane_setup();
-        one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
-        init_store();      // (last: the store's arena is registered with the driver - page-locked memory the other pinned allocations must come before)
-        preload_store();
+        // A RAM store that is not registered with the driver (DS4_STORE_ZC, one GPU) is filled before the PCIe lane is
+        // set up: the lane then calibrates against the store's experts (lane_warm, lane_copy) rather than the page cache.
+        // With the store's arena registered (want_zc) it stays last, after the lane's pinned allocations.
+        const bool store_zc = std::getenv("DS4_STORE_ZC") && std::atoi(std::getenv("DS4_STORE_ZC")) != 0 &&
+                              devs.size() == 1 && !L.empty() && L[0].nm == 1;
+        if (store_zc) {
+            lane_setup();
+            one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
+            init_store();      // (last: the store's arena is registered with the driver - page-locked memory the other pinned allocations must come before)
+            preload_store();
+        } else {
+            init_store();
+            preload_store();
+            lane_setup();
+            one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
+        }
         // On by default for a Windows HIP build on an APU (Strix Halo: measured +7.5% decode, no change in the prompt); DS4_NO_VIEW=1 forces it
         // on anywhere, DS4_NO_VIEW=0 turns it off
         bool no_view = std::getenv("DS4_NO_VIEW") != nullptr && std::atoi(std::getenv("DS4_NO_VIEW")) != 0;
@@ -6543,9 +6556,12 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: RAM store: the auto size (%.1f GB) holds less than the CPU lane's experts (%.1f GB): the hottest are kept, the "
                                      "rest is read from the SSD as the prompt picks it (--ssd-cache N sets the size)\n", gb, lane_gb);
         }
-        std::vector<ExpertStore::LayerGeo> geo((size_t) g.nl);   // (the trunk's layers: the drafter's bigger experts stay in place)
+        std::vector<ExpertStore::LayerGeo> geo(L.size());   // (the trunk's layers, and the drafter's when its blobs fit the slot)
+        size_t trunk_blob = 0;
+        for (const Layer& l : L)
+            if (l.il < g.nl) trunk_blob = std::max(trunk_blob, l.blob);
         for (const Layer& l : L) {
-            if (l.il >= g.nl) continue;
+            if (l.il >= g.nl && (l.blob == 0 || l.blob > trunk_blob || l.n_exp <= 0)) continue;
             ExpertStore::LayerGeo& gl = geo[(size_t) l.il];
             gl.n_exp = l.n_exp;
             for (int r = 0; r < 3; ++r) {
@@ -6570,6 +6586,41 @@ struct Model::Impl {
         // took which expert, the CPU lane's are the mmap path's byte for byte)
         const bool want_zc = std::getenv("DS4_STORE_ZC") && std::atoi(std::getenv("DS4_STORE_ZC")) != 0 && devs.size() == 1 &&
                              L[0].nm == 1;
+        // The decode PCIe lane's GPU copies read the store's pinned chunks directly (cudaHostRegister, identity mapped
+        // for every GPU): no reader thread copies the expert from the store into the staging buffer first.  On by
+        // default when the lane is on; DS4_STREAM_STORE_PIN=0 falls back to the staging copy.
+        bool reg_identity = !devs.empty();
+        for (const Dev& d : devs) {
+            int v = 0;
+            if (cudaDeviceGetAttribute(&v, cudaDevAttrCanUseHostPointerForRegisteredMem, d.id) != cudaSuccess || !v) {
+                (void) cudaGetLastError();
+                reg_identity = false;
+            }
+        }
+        const char* pv = std::getenv("DS4_STREAM_STORE_PIN");
+        const bool pin_store = !want_zc && reg_identity && !lane_env_off() && !L.empty() && L[0].nm == 1 &&
+                               (pv == nullptr || std::atoi(pv) != 0);
+        if (pin_store) {
+            const int dev0 = devs[0].id;
+            cfg.pin_chunk = [dev0](void* h, size_t n) -> void* {
+                cudaSetDevice(dev0);
+                if (cudaHostRegister(h, n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return nullptr;
+                }
+                void* d = nullptr;
+                if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess || d != h) {
+                    (void) cudaGetLastError();
+                    cudaHostUnregister(h);
+                    return nullptr;
+                }
+                return d;
+            };
+            cfg.unpin_chunk = [dev0](void* h) {
+                cudaSetDevice(dev0);
+                cudaHostUnregister(h);
+            };
+        }
         if (want_zc) {   // the arena's chunks registered for the GPU to read in place (zero-copy over PCIe)
             const int dev0 = devs[0].id;
             {   // (a unified-memory GPU whose budget the weights already fill: the registered store is the same RAM, past the budget the GPU faults)
@@ -6655,13 +6706,13 @@ struct Model::Impl {
         std::vector<std::pair<double, std::pair<int, int>>> cand;
         double tot = 0;
         for (const Layer& l : L) {
-            if (l.il >= g.nl) continue;
+            if (!store->covers(l.il)) continue;
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
             for (int e = 0; e < l.n_exp; ++e) tot += p[e];
         }
         if (tot <= 0) return;   // (no profile yet: the first tokens fill it)
         for (const Layer& l : L) {
-            if (l.il >= g.nl) continue;
+            if (!store->covers(l.il)) continue;
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] < 0 && p[e] > 0) cand.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
@@ -6677,7 +6728,7 @@ struct Model::Impl {
         if (strata::ds4::store_feature_default(env_tri("DS4_STORE_SPARE"), defaults_026())) {
             std::vector<std::pair<double, std::pair<int, int>>> vr, zero;
             for (const Layer& l : L) {
-                if (l.il >= g.nl) continue;
+                if (!store->covers(l.il)) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 for (int e = 0; e < l.n_exp; ++e) {
                     if (l.slot[(size_t) e] >= 0) vr.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
@@ -6705,6 +6756,9 @@ struct Model::Impl {
         std::fprintf(stderr, "ds4: RAM store: %zu of the profile's hottest experts read in (%.1f GB) in %.1f s%s\n", n,
                      (double) n * (double) L[0].blob / 1e9, (now_ms() - t0) / 1000.0,
                      tail.empty() ? "" : "; the rest is read in the background");
+        if (store->pinned_chunks() > 0)
+            std::fprintf(stderr, "ds4: RAM store: %zu chunks pinned for the PCIe lane's direct GPU copies\n",
+                         store->pinned_chunks());
         if (tail.empty()) return;
         store_bg = std::thread([this, tail, leave] {
             const double tb = now_ms();
@@ -9686,6 +9740,8 @@ struct Model::Impl {
         pcie::Pull* pull = nullptr;
         unsigned seq = 0;
         int slot[pcie::kSlots] = {}, e[pcie::kSlots] = {};
+        int pin_slot[pcie::kSlots] = {};   // store slot pinned for a direct fetch, -1: staging copy
+        int pin_layer = -1;                // the store's layer for pin_slot
         std::atomic<int> left{0};
         std::atomic<unsigned> bad{0};
         double t0 = 0, t_done = 0;   // its reads' start; the device's pull of the last one seen (0: not seen)
@@ -9719,9 +9775,9 @@ struct Model::Impl {
         return v == nullptr || std::atoi(v) == 0;
     }
     int lane_class(int li) const { return li >= 0 && li < (int) ln_layer.size() ? ln_layer[(size_t) li] : -1; }
-    // a layer the PCIe lane can serve: a trunk layer of one GPU, a GGUF's experts, whose decode picks fit the slots
+    // a layer the PCIe lane can serve: one GPU's layer, a GGUF's experts, whose decode picks fit the slots
     static bool lane_layer_ok(const Layer& l) {
-        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
+        return l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
     }
     std::string lane_fmt(const Layer& l) const {
         return std::string(gg::type_name(gg::expert_type(l.lay, 0))) + "/" + gg::type_name(gg::expert_type(l.lay, 1)) +
@@ -9763,7 +9819,7 @@ struct Model::Impl {
             for (const Layer& l : L)
                 if (lane_layer_ok(l) && l.dev == (int) di) {
                     stride = std::max(stride, align256(l.blob));
-                    D.slots = ln_win ? pcie::kSlots : std::max(D.slots, l.k_exp);   // (a window streams more)
+                    D.slots = ln_win ? std::max(1, std::min(pcie::kSlots, ln_win_max)) : std::max(D.slots, l.k_exp);   // (a window streams more)
                     exp_b += (double) l.blob * l.n_exp;
                 }
             if (stride == 0) continue;
@@ -9814,20 +9870,57 @@ struct Model::Impl {
         const int i = J.slot[j], e = J.e[j];
         uint8_t* stg = ln_host + (size_t) i * ln_stride;
         const bool zc = zc_ok(l, e);   // (in place: the device pulls it from where it lies, nothing to read)
-        const bool held = zc || (!l.ram.empty() && l.ram[(size_t) e] >= 0);
-        bool ok = !held || zc || read_mx(l, e, stg);
-        for (int r = 0; r < 3; ++r) {
-            if (ok && !held)
-                ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
-                                stg + l.lay.trellis[r]);
-            if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
-                J.bad.fetch_or(1u << i);
-                *(volatile unsigned*) &J.pull->bad[i] = 1u;
+        // (the RAM store: a direct pull has the slot pinned and its matrices' ready flags already published by
+        // lane_publish - the GPU copies from the pinned store; otherwise copy from the store's RAM into the staging.
+        // The store's arena is GPU-visible only when its chunks are pinned (DS4_STREAM_STORE_PIN / DS4_STORE_ZC).)
+        bool copied = false;
+        if (J.pin_slot[j] >= 0) {
+            copied = true;   // (matrices and ready flags were set in lane_publish)
+        } else if (!zc && store && store->covers(l.il)) {
+            std::vector<char> sok;
+            std::vector<int> ssl;
+            store->begin(l.il, &e, 1, sok, ssl);
+            if (ssl[0] >= 0 && store->wait_slots(ssl, sok, 0, 1) && sok[0]) {
+                const int s = ssl[0];
+                for (int r = 0; r < 3; ++r) {
+                    std::memcpy(stg + l.lay.trellis[r], store->mat(s, r), mx_part_bytes(l, r));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *(volatile unsigned*) &J.pull->ready[i][r] = J.seq;
+                }
+                store->release(l.il, &e, 1, sok);
+                copied = true;
             }
-            std::atomic_thread_fence(std::memory_order_release);
-            *(volatile unsigned*) &J.pull->ready[i][r] = J.seq;
         }
-        if (J.left.fetch_sub(1, std::memory_order_acq_rel) != 1 || ln_no_done.load()) return;
+        if (!copied) {
+            const bool held = zc || (!l.ram.empty() && l.ram[(size_t) e] >= 0);
+            bool ok = !held || zc || read_mx(l, e, stg);
+            for (int r = 0; r < 3; ++r) {
+                if (ok && !held)
+                    ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
+                                    stg + l.lay.trellis[r]);
+                if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
+                    J.bad.fetch_or(1u << i);
+                    *(volatile unsigned*) &J.pull->bad[i] = 1u;
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile unsigned*) &J.pull->ready[i][r] = J.seq;
+            }
+        }
+        if (J.left.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        auto release_pins = [&] {
+            if (J.pin_layer >= 0 && store)
+                for (int q = 0; q < J.n; ++q)
+                    if (J.pin_slot[q] >= 0) {
+                        const int pe = J.e[q];
+                        std::vector<char> pok(1, 1);
+                        store->release(J.pin_layer, &pe, 1, pok);
+                        J.pin_slot[q] = -1;
+                    }
+        };
+        if (ln_no_done.load()) {
+            release_pins();
+            return;
+        }
         // the last read: until the device has pulled them all (the stream lane's end, decode's timing of it) - it does
         // soon (its fetch kernel waits for nothing else); not seen within 200 ms: never waited for again
         const double t = now_ms();
@@ -9836,6 +9929,7 @@ struct Model::Impl {
                 ln_no_done.store(true);
                 std::fprintf(stderr, "ds4: PCIe lane: the device's pull of streamed experts not seen by the host - "
                                      "decode times the CPU lane alone\n");
+                release_pins();
                 return;
             }
             if (it < 64)
@@ -9843,6 +9937,7 @@ struct Model::Impl {
             else
                 std::this_thread::yield();
         }
+        release_pins();
         J.t_done = now_ms();
         const volatile pcie::Pull* vp = J.pull;
         const unsigned long long tb = vp->t_beg, te = vp->t_end;
@@ -9859,7 +9954,7 @@ struct Model::Impl {
     // n experts of layer l read into the pinned slots slot[q] <- expert ex[q] for pull P (seq); lane_wait: until the
     // reads are done (one batch at a time), the picks that failed (their bits)
     void lane_go(const Layer& l, int di, int n, const int* slot, const int* ex, pcie::Pull* P, unsigned seq,
-                 LaneCls* cls = nullptr, bool warm = false) {
+                 LaneCls* cls = nullptr, bool warm = false, const int* pins = nullptr, int pin_layer = -1) {
         LaneJob& J = ln_job;
         J.l = &l;
         J.cls = cls;
@@ -9868,6 +9963,8 @@ struct Model::Impl {
         J.n = n;
         J.pull = P;
         J.seq = seq;
+        for (int q = 0; q < pcie::kSlots; ++q) J.pin_slot[q] = q < n && pins != nullptr ? pins[q] : -1;
+        J.pin_layer = pin_layer;
         for (int q = 0; q < n; ++q) J.slot[q] = slot[q], J.e[q] = ex[q];
         J.bad.store(0);
         J.left.store(n);
@@ -9882,21 +9979,41 @@ struct Model::Impl {
         return ln_job.bad.load();
     }
     // a pull's picks: src[i] for slot i (0: none), the read flags clear, then its seq (after a release fence); mat[i]:
-    // an expert pulled in place (se[i], slot i's expert of layer l) - its matrices where they lie, else 0
+    // an expert pulled in place (se[i], slot i's expert of layer l) - its matrices where they lie, else 0.  pins[i]:
+    // a store slot pinned for a direct GPU fetch from the pinned store (its matrices and ready flags are set here).
     void lane_publish(pcie::Pull* P, unsigned seq, const LaneDev& D, unsigned mask, const Layer* l = nullptr,
                       const int* se = nullptr, const signed char* went = nullptr,
-                      const unsigned long long* dst = nullptr) {
+                      const unsigned long long* dst = nullptr, const int* pins = nullptr) {
         for (int i = 0; i < pcie::kSlots; ++i) {
             const bool on = ((mask >> i) & 1u) != 0u;
             const bool zc = on && l != nullptr && se != nullptr && zc_ok(*l, se[i]);
+            const unsigned long long pd = on && !zc && l != nullptr && pins != nullptr && pins[i] >= 0 && store
+                                              ? store->dev_blob(pins[i]) : 0ull;
             P->src[i] = on ? (unsigned long long) (D.host_dev + (size_t) i * D.hstride) : 0ull;
-            for (int r = 0; r < 3; ++r) P->mat[i][r] = zc ? (unsigned long long) zc_mat(*l, se[i], r) : 0ull;
+            for (int r = 0; r < 3; ++r) {
+                P->mat[i][r] = zc ? (unsigned long long) zc_mat(*l, se[i], r)
+                                  : (pd != 0ull ? pd + l->lay.trellis[r] : 0ull);
+                if (pd != 0ull) P->ready[i][r] = seq;
+            }
             P->dst[i] = on && dst != nullptr ? dst[i] : 0ull;
             P->bad[i] = 0u;
         }
         for (int e = 0; e < pcie::kPullEnt; ++e) P->ent[e] = went != nullptr ? went[e] : (signed char) -1;
         std::atomic_thread_fence(std::memory_order_release);
         *(volatile unsigned*) &P->seq = seq;
+    }
+    // Pins an expert's store slot for a direct GPU fetch (only if it is ready and its chunk is pinned/mapped); -1 if
+    // it must go through the staging copy.
+    int lane_pin_store(const Layer& l, int e) {
+        if (!store || !store->covers(l.il)) return -1;
+        const int s = store->pin_ready(l.il, e);
+        if (s < 0) return -1;
+        if (store->dev_blob(s) == 0ull) {
+            std::vector<char> ok(1, 1);
+            store->release(l.il, &e, 1, ok);
+            return -1;
+        }
+        return s;
     }
 
     // expert e of layer l in RAM now (the RAM tier, or its pages in the page cache: two sampled pages, of its gate and
@@ -9905,6 +10022,7 @@ struct Model::Impl {
     // decode's timing leaves its request out.  Taking every page as in RAM there had decode time the SSD as the CPU
     // lane: a Strix Halo's MXFP4 expert 5.9 ms against 0.14)
     bool lane_warm(const Layer& l, int e) const {
+        if (store && store->find(l.il, e) >= 0) return true;
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
         return os::resident_sampled(mx_mat(l, e, 0), mx_part_bytes(l, 0), 1) &&
                os::resident_sampled(mx_mat(l, e, 2), mx_part_bytes(l, 2), 1);
@@ -10070,7 +10188,8 @@ struct Model::Impl {
         }
         signed char went[pcie::kPullEnt];
         for (int e = 0; e < pcie::kPullEnt; ++e) went[e] = -1;
-        int slot[pcie::kSlots], exq[pcie::kSlots], se[pcie::kSlots];
+        int slot[pcie::kSlots], exq[pcie::kSlots], se[pcie::kSlots], pins[pcie::kSlots];
+        for (int q = 0; q < pcie::kSlots; ++q) pins[q] = -1;
         unsigned long long dst[pcie::kSlots] = {};
         if (ns > 0) {
             std::vector<std::pair<int, int>> keep;
@@ -10088,14 +10207,15 @@ struct Model::Impl {
                 se[q] = exq[q] = ex[(size_t) q].second;
                 lt.mask |= 1u << q;
                 dst[q] = land_dst(l, se[q], q, seq, ids, T);
+                pins[q] = ln_zc ? -1 : lane_pin_store(l, se[q]);
             }
         }
-        lane_publish(P, seq, D, lt.mask, &l, se, went, dst);
+        lane_publish(P, seq, D, lt.mask, &l, se, went, dst, pins);
         lt.n_s = ns;
         C.n_stream += ns;
         st.stream_experts += ns;
         if (ns > 0) {
-            lane_go(l, C.dev, ns, slot, exq, P, seq, ln_zc ? &C : nullptr, ln_zc);   // (in place: the device's time)
+            lane_go(l, C.dev, ns, slot, exq, P, seq, ln_zc ? &C : nullptr, ln_zc, pins, l.il);   // (in place: the device's time)
             ln_job.ab = -1;
             ln_job.t_start = lt.t0;
             ln_job.t_cpu = 0;
@@ -10299,13 +10419,18 @@ struct Model::Impl {
     bool lane_pull_cal(const Layer& l, int di, int n, const int* ex, unsigned long long* plan, unsigned long long* plan2) {
         LaneDev& D = ln_dev[(size_t) di];
         const unsigned seq = ++ln_cal_seq;
-        int slot[kPicks], se[kPicks];
-        for (int q = 0; q < n; ++q) slot[q] = q, se[q] = ex[q];
-        lane_publish(ln_cal_pull, seq, D, (1u << n) - 1u, &l, se);
+        int slot[pcie::kSlots], se[pcie::kSlots], pins[pcie::kSlots];
+        for (int q = 0; q < pcie::kSlots; ++q) pins[q] = -1;
+        for (int q = 0; q < n; ++q) {
+            slot[q] = q;
+            se[q] = ex[q];
+            pins[q] = zc_ok(l, ex[q]) ? -1 : lane_pin_store(l, ex[q]);
+        }
+        lane_publish(ln_cal_pull, seq, D, (1u << n) - 1u, &l, se, nullptr, nullptr, pins);
         cudaSetDevice(devs[(size_t) di].id);
         pcie::stream_fetch(ln_cal_pull, seq, D.cflag, D.vram, D.stride, lane_mats(l), !D.direct, plan, plan2,
                            std::max(n, 1), D.blocks, D.cs);
-        lane_go(l, di, n, slot, ex, ln_cal_pull, seq);
+        lane_go(l, di, n, slot, ex, ln_cal_pull, seq, nullptr, false, pins, l.il);
         const bool ok = cudaStreamSynchronize(D.cs) == cudaSuccess;
         const unsigned bad = lane_wait();
         if (!ok) cudaGetLastError();
@@ -10451,7 +10576,8 @@ struct Model::Impl {
             // (#551) a pick can be cold only where an expert is in neither VRAM nor the RAM tier (the RAM tier keeps its
             // experts: an expert the VRAM cache gives back takes the RAM place of the one it lets in)
             for (int e = 0; e < l.n_exp && !C.cold; ++e)
-                C.cold = l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0);
+                C.cold = l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) &&
+                         !(store && store->find(l.il, e) >= 0);
         }
         std::string err;
         const char* rv = std::getenv("DS4_STREAM_THREADS");
@@ -10494,7 +10620,8 @@ struct Model::Impl {
                 for (int e = 0; e < l.n_exp && ex.size() < 8; ++e)
                     if (l.slot[(size_t) e] < 0 && lane_warm(l, e) == (pass == 0)) ex.push_back(e);
             if (ex.empty()) continue;
-            for (int e : ex) read_mx(l, e, ln_host);   // (their pages in RAM)
+            for (int e : ex)   // (their pages in RAM; the store reads them from its own slots)
+                if (!(store && store->find(l.il, e) >= 0)) read_mx(l, e, ln_host);
             LaneGpu b;
             Dev& d = devs[(size_t) C.dev];
             size_t tmp_b = 0;   // (freed below: not the device's scratch)

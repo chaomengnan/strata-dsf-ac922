@@ -66,6 +66,10 @@ public:
         // a new chunk of the arena for the GPU to read in place: returns the device address of `host` (null: not visible)
         std::function<void*(void* host, size_t bytes)> map_chunk;
         std::function<void(void* host)> unmap_chunk;
+        // pinned for the GPU's PCIe lane (not GPU-visible compute slots): returns the chunk's device address of its host
+        // pointer (null: pinning failed; the lane copies such slots through its staging buffer)
+        std::function<void*(void* host, size_t bytes)> pin_chunk;
+        std::function<void(void* host)> unpin_chunk;
         size_t reserve = 192;              // slots kept evictable (not visible) for the window's demand and guesses
         int vis_percent = 100;             // the share of experts the GPU may take (by a fixed hash): the rest stay the CPU lane's, so both lanes work
     };
@@ -110,21 +114,32 @@ public:
     }
     ~ExpertStore() {
         io_.reset();
-        for (size_t i = 0; i < chunks_.size(); ++i)
+        for (size_t i = 0; i < chunks_.size(); ++i) {
             if (cfg_.unmap_chunk && chunk_dev_[i] != nullptr) cfg_.unmap_chunk(chunks_[i].first);
+            if (cfg_.unpin_chunk && i < chunk_pin_.size() && chunk_pin_[i] != nullptr) cfg_.unpin_chunk(chunks_[i].first);
+        }
         os::range_release(arena_, arena_bytes_);
     }
 
     size_t slot_bytes() const { return slot_bytes_; }
     size_t slots_allocated() const { return nalloc_; }
     size_t slots_max() const { return nmax_; }
+    size_t pinned_chunks() const {
+        size_t n = 0;
+        for (void* p : chunk_pin_) n += p != nullptr;
+        return n;
+    }
     const Stats& stats() const { return st_; }
     double busy_ms() const { return io_ ? io_->busy_ms() : 0.0; }
     static constexpr size_t kSlack = 8192;
 
     /// The slot holding (layer, e) ready to read, or -1.  (Any thread; a slot found stays valid while it is pinned or visible.)
+    bool covers(int layer) const {
+        return layer >= 0 && layer < (int) geo_.size() && geo_[(size_t) layer].n_exp > 0;
+    }
     int find(int layer, int e) const {
-        if (layer < 0 || layer >= (int) where_.size()) return -1;   // (a layer the store does not cover: the DSpark drafter's)
+        if (layer < 0 || layer >= (int) where_.size()) return -1;   // (a layer the store does not cover)
+        if (e < 0 || e >= (int) where_[(size_t) layer].size()) return -1;
         const int s = where_[(size_t) layer][(size_t) e];
         if (s < 0) return -1;
         Slot& sp = slots_[(size_t) s];
@@ -133,11 +148,29 @@ public:
     }
     const uint8_t* mat(int slot, int r) const { return slots_[(size_t) slot].base + geo_[(size_t) slots_[(size_t) slot].layer].tr[r]; }
     const uint8_t* blob(int slot) const { return slots_[(size_t) slot].base; }
-    /// The device address of the slot's blob (0: the arena is not mapped for the GPU)
+    /// The device address of the slot's blob (0: the arena is not mapped / pinned for the GPU)
     unsigned long long dev_blob(int slot) const {
         const size_t c = (size_t) slot / kChunk;
-        if (c >= chunk_dev_.size() || chunk_dev_[c] == nullptr) return 0;
-        return (unsigned long long) ((uint8_t*) chunk_dev_[c] + (slots_[(size_t) slot].base - (uint8_t*) chunks_[c].first));
+        const size_t off = (size_t) (slots_[(size_t) slot].base - (uint8_t*) chunks_[c].first);
+        if (c < chunk_dev_.size() && chunk_dev_[c] != nullptr)
+            return (unsigned long long) ((uint8_t*) chunk_dev_[c] + off);
+        if (c < chunk_pin_.size() && chunk_pin_[c] != nullptr)
+            return (unsigned long long) ((uint8_t*) chunk_pin_[c] + off);
+        return 0;
+    }
+    /// Pins (layer, e) for a GPU fetch if its slot is ready now (never waits for a fill); returns the slot or -1.
+    /// The caller releases it (release(layer, &e, 1, ok) with ok = {1}).
+    int pin_ready(int layer, int e) {
+        if (layer < 0 || layer >= (int) where_.size()) return -1;
+        std::lock_guard<std::mutex> lk(mu_);
+        const int s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return -1;
+        Slot& sp = slots_[(size_t) s];
+        try_ready(sp);
+        if (sp.state.load(std::memory_order_acquire) != kReady || sp.layer != layer || sp.expert != e) return -1;
+        sp.pin++;
+        sp.tick = ++clock_;
+        return s;
     }
 
     /// Makes the experts es[0..n) of `layer` ready and pinned (reading what is not here), waiting for the reads; the
@@ -405,9 +438,11 @@ public:
                 sp.base = nullptr;
             }
             if (cfg_.unmap_chunk && chunk_dev_[c] != nullptr) cfg_.unmap_chunk(chunks_[c].first);
+            if (cfg_.unpin_chunk && c < chunk_pin_.size() && chunk_pin_[c] != nullptr) cfg_.unpin_chunk(chunks_[c].first);
             os::range_decommit(chunks_[c].first, chunks_[c].second);
             chunks_.pop_back();
             chunk_dev_.pop_back();
+            if (c < chunk_pin_.size()) chunk_pin_.pop_back();
             nalloc_ = first;
             free_hint_ = std::min(free_hint_, first);
             ++done;
@@ -535,6 +570,8 @@ private:
         chunks_.push_back({p, bytes});
         void* dev = cfg_.map_chunk ? cfg_.map_chunk(p, bytes) : nullptr;
         chunk_dev_.push_back(dev);
+        void* pin = cfg_.pin_chunk ? cfg_.pin_chunk(p, bytes) : nullptr;
+        chunk_pin_.push_back(pin);
         for (size_t i = 0; i < n; ++i) slots_[nalloc_ + i].base = (uint8_t*) p + i * slot_bytes_ + kSlack;
         nalloc_ += n;
         return true;
@@ -580,6 +617,7 @@ private:
     std::unique_ptr<Slot[]> slots_;
     std::vector<std::pair<void*, size_t>> chunks_;
     std::vector<void*> chunk_dev_;
+    std::vector<void*> chunk_pin_;
     std::vector<std::vector<int>> where_;
     std::vector<std::vector<float>> heat_;
     std::vector<uint64_t> hits_in_layer_;
