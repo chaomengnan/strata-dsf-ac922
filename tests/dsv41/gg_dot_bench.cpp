@@ -44,7 +44,9 @@ static void fill_blocks(uint8_t* w, size_t bytes, int type, uint64_t seed) {
             for (int k = 0; k < 4; ++k) sc[k] = (uint16_t) ((sc[k] & 0x0fff) | ((d >> (4 * k)) & 0xf) << 12);
             std::memcpy(w + o + 48, sc, 8);
         } else {
-            std::memcpy(w + o, &d, sizeof d);
+            // Q3_K keeps its F16 super-block scale in the last field of the block, not at offset 0
+            const size_t doff = type == 11 ? bb - 2 : 0;
+            std::memcpy(w + o + doff, &d, sizeof d);
         }
     }
 }
@@ -165,7 +167,8 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 4; ++k) sc[k] = (uint16_t) ((sc[k] & 0x0fff) | ((d >> (4 * k)) & 0xf) << 12);
             std::memcpy(&w[o + 48], sc, 8);
         } else {
-            std::memcpy(&w[o], &d, sizeof d);
+            const size_t doff = type == 11 ? bb - 2 : 0;
+            std::memcpy(&w[o + doff], &d, sizeof d);
         }
     }
     std::vector<std::vector<uint8_t>> a((size_t) nt, std::vector<uint8_t>(f.act_bytes));

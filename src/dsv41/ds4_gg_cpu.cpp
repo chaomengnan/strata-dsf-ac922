@@ -15,6 +15,9 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
+#if defined(__POWER9_VECTOR__)
+#include "ds4_iq_ppc_nt.hpp"
+#endif
 
 #include <mutex>
 #include <vector>
@@ -91,7 +94,15 @@ void gg_cpu_quant(int act, const float* x, int k, void* dst) {
 // (both wait for the codebook lookups), x1.7-2.9 at 2-4 tokens, x1.4 on IQ3_S already at one; so by default ggml's dot below
 // min_tokens(type) and these rows from there.  DS4_GG_IQ256=0 never takes them, =1 always (the old opt-in).
 static int g_iq256 = -1;   // -1: from the environment and the CPU, 0 off, 1 always, 2 from min_tokens(type)
-void gg_cpu_set_iq256(int mode) { g_iq256 = mode; }
+#if defined(__POWER9_VECTOR__)
+static int g_ppc_nt = -1;   // POWER9 pair rows: -1 from the environment (on by default), 0 off, 1 on
+#endif
+void gg_cpu_set_iq256(int mode) {
+    g_iq256 = mode;
+#if defined(__POWER9_VECTOR__)
+    g_ppc_nt = mode == 0 ? 0 : 1;   // the bench's mode 0 is ggml's dot alone, 1/2 take the multi-token rows
+#endif
+}
 // IQ1_M from one token too: ggml's own IQ1_M dot (and IQ1_S's) uses _pdep_u64 where the build has BMI2, which AMD Zen 1/2 run in
 // microcode - 1.8 GB/s against these rows' 33 GB/s on an EPYC 7452 (a 2.00 set decodes 3x slower on one card), 19-31 GB/s on Intel.
 // The rows are bit-identical, so taking them at every token count only changes the speed.
@@ -199,6 +210,75 @@ static bool want_512(int type, int nt) {
     if (type == 29) return nt >= 2 || fam >= 0x1A;
     return false;
 }
+#if defined(__POWER9_VECTOR__)
+// POWER9 VSX pair rows (ds4_iq_ppc_nt.hpp): two activation tokens per pass over a weight row, decoded once.  Every token
+// keeps ggml-cpu's PowerPC vec_dot arithmetic order, so this is bit-identical (checked once per type here, as own_ok does
+// for the x86 rows); only two-token pairs are taken, an odd last token uses ggml-cpu's own dot.
+static bool ppc_nt_ok(int type) {
+    static std::once_flag once[32];
+    static bool ok[32];
+    const int k = type & 31;
+    std::call_once(once[k], [&] {
+        ok[k] = false;
+        if (!ppc_nt::supported(type)) return;
+        const ggml_type_traits_cpu* tc = ggml_get_type_traits_cpu((ggml_type) type);
+        const ggml_type_traits_cpu* q8 = tc ? ggml_get_type_traits_cpu(tc->vec_dot_type) : nullptr;
+        if (tc == nullptr || tc->vec_dot == nullptr || q8 == nullptr || q8->from_float == nullptr) return;
+        const int n = 1024, rows = 7;
+        const size_t rb = ggml_row_size((ggml_type) type, n), bb = ggml_type_size((ggml_type) type), ab = ggml_row_size(tc->vec_dot_type, n);
+        uint64_t st = 0x9E3779B97F4A7C15ull + (uint64_t) type;
+        auto next = [&st] { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st; };
+        std::vector<uint8_t> w(rb * rows);
+        for (auto& b : w) b = (uint8_t) next();
+        const size_t doff = type == 11 ? bb - sizeof(ggml_half) : 0;   // Q3_K's d is the last field of its block
+        for (size_t o = 0; o < w.size(); o += bb) {
+            const ggml_fp16_t d = ggml_fp32_to_fp16(0.002f + 0.001f * (float) (next() % 16));
+            std::memcpy(&w[o + doff], &d, sizeof d);
+        }
+        for (int nt : {2, 3, 4, 5, 6, 8, 16, 33}) {
+            std::vector<std::vector<uint8_t>> a((size_t) nt, std::vector<uint8_t>(ab));
+            std::vector<const void*> ap((size_t) nt);
+            std::vector<std::vector<float>> o0((size_t) nt, std::vector<float>(rows)), o1 = o0;
+            std::vector<float*> p1((size_t) nt);
+            for (int t = 0; t < nt; ++t) {
+                std::vector<float> x((size_t) n);
+                for (auto& v : x) v = ((float) (next() % 2001) - 1000.0f) * 1e-3f;
+                q8->from_float(x.data(), a[(size_t) t].data(), n);
+                ap[(size_t) t] = a[(size_t) t].data();
+                p1[(size_t) t] = o1[(size_t) t].data();
+                for (int r = 0; r < rows; ++r) tc->vec_dot(n, &o0[(size_t) t][(size_t) r], 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);
+            }
+            for (int t = 0; t + 1 < nt; t += 2)
+                ppc_nt::rows_nt2(type, w.data(), rb, n, ap.data() + t, 2, p1.data() + t, 0, rows);
+            for (int t = 0; t + 1 < nt; t += 2)
+                for (int k = 0; k < 2; ++k)
+                    if (std::memcmp(o0[(size_t) (t + k)].data(), o1[(size_t) (t + k)].data(), rows * sizeof(float)) != 0) {
+                        if (dbg() || std::getenv("DS4_GG_VERBOSE")) {
+                            std::fprintf(stderr, "ds4: CPU lane type %d: POWER9 pair rows differ from ggml-cpu's dot at %d tokens (t %d k %d), not used\n", type, nt, t, k);
+                            for (int r = 0; r < rows; ++r) {
+                                uint32_t a, b;
+                                std::memcpy(&a, &o0[(size_t) (t + k)][(size_t) r], 4);
+                                std::memcpy(&b, &o1[(size_t) (t + k)][(size_t) r], 4);
+                                if (a != b) std::fprintf(stderr, "  row %d ref %08x (%g) own %08x (%g)\n", r, a, o0[(size_t) (t + k)][(size_t) r], b, o1[(size_t) (t + k)][(size_t) r]);
+                            }
+                        }
+                        return;
+                    }
+        }
+        ok[k] = true;
+    });
+    return ok[k];
+}
+static bool use_ppc_nt(int type, int nt) {
+    if (nt < 2) return false;
+    if (g_ppc_nt < 0) {
+        const char* v = std::getenv("DS4_GG_PPC_NT");
+        g_ppc_nt = v == nullptr ? 1 : std::atoi(v) != 0 ? 1 : 0;
+    }
+    if (g_ppc_nt == 0 || !ppc_nt::supported(type)) return false;
+    return ppc_nt_ok(type);
+}
+#endif
 // 0: ggml-cpu's dot, 1: the AVX2 rows, 2: the AVX-512 rows
 static int use_iq256(int type, int nt) {
     if (g_iq256 < 0) {
@@ -216,6 +296,17 @@ static int use_iq256(int type, int nt) {
 
 static void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     if (nt > 0) {
+#if defined(__POWER9_VECTOR__)
+        if (use_ppc_nt(type, nt)) {
+            int t = 0;
+            for (; t + 1 < nt; t += 2) ppc_nt::rows_nt2(type, w, rb, n, act + t, 2, out + t, r0, r1);
+            if (t < nt) {
+                const ggml_type_traits_cpu* tc = ggml_get_type_traits_cpu((ggml_type) type);
+                for (int r = r0; r < r1; ++r) tc->vec_dot(n, &out[t][r], 0, w + (size_t) r * rb, 0, act[t], 0, 1);
+            }
+            return;
+        }
+#endif
         const int impl = use_iq256(type, nt);
         if (impl == 2) {
             strata::kernels::cpu::iq512x_rows(type, w, rb, n, act, nt, out, r0, r1);
