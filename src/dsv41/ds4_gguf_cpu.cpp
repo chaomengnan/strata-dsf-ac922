@@ -253,9 +253,7 @@ void rows_q_ppc(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* 
                 const vector signed char a1 = vec_xl(0, (const signed char*) (aq[i] + qoff + 64));
                 vector signed int su = vec_msum(a0, w0, zero);
                 su = vec_msum(a1, w1, su);
-                su = vec_add(su, vec_sld(su, su, 4));
-                su = vec_add(su, vec_sld(su, su, 8));
-                const int s = vec_extract(su, 0) + ac[i][act_lane(b)];
+                const int s = vec_extract(vec_sums(su, zero), 3) + ac[i][act_lane(b)];
                 acc[i][l] = std::fma((float) s, wscale * ad[i][act_lane(b)], acc[i][l]);
             }
         }
@@ -263,6 +261,44 @@ void rows_q_ppc(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* 
             const float* A = acc[i];
             y[i][r - r0] = ((A[0] + A[4]) + (A[2] + A[6])) + ((A[1] + A[5]) + (A[3] + A[7]));
         }
+    }
+}
+
+// single-token specialization: no per-token pointer arrays/loop inside the block loop (same arithmetic, bit for bit)
+void rows_q_ppc1(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* act0, float* y) {
+    const float* t = e8().v;
+    alignas(16) static const unsigned char lut_s[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
+    const vector unsigned char lut = vec_ld(0, (const unsigned char*) lut_s);
+    const vector unsigned char m4 = vec_splats((unsigned char) 0x0f);
+    const vector unsigned char sh4 = vec_splats((unsigned char) 4);
+    const vector signed int zero = vec_splats((int32_t) 0);
+    const int nb = k / kBlock;
+    const size_t aqbytes = act_qbytes(k), agroups = act_groups(k);
+    const uint8_t* a = (const uint8_t*) act0;
+    const int8_t* aq = (const int8_t*) a;
+    const float* ad = (const float*) (a + aqbytes);
+    const int32_t* ac = (const int32_t*) (a + aqbytes + 32 * agroups);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* p = w + (size_t) r * rb;
+        float acc[8] = {};
+        for (int b = 0; b < nb; ++b, p += kBytes) {
+            const vector unsigned char raw = (vector unsigned char) vec_xl(0, (const unsigned char*) (p + 1));
+            const vector unsigned char lo = vec_and(raw, m4);
+            const vector unsigned char hi = vec_sr(raw, sh4);
+            const vector unsigned char w0 = vec_perm(lut, lut, lo);
+            const vector unsigned char w1 = vec_perm(lut, lut, hi);
+            const int al = act_lane(b);
+            const int l = al & 7;
+            const int qoff = (b >> 2) * 128 + (b & 3) * 16;
+            const float wscale = t[p[0]];
+            const vector signed char a0 = vec_xl(0, (const signed char*) (aq + qoff));
+            const vector signed char a1 = vec_xl(0, (const signed char*) (aq + qoff + 64));
+            vector signed int su = vec_msum(a0, w0, zero);
+            su = vec_msum(a1, w1, su);
+            const int s = vec_extract(vec_sums(su, zero), 3) + ac[al];
+            acc[l] = std::fma((float) s, wscale * ad[al], acc[l]);
+        }
+        y[r - r0] = ((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7]));
     }
 }
 #endif
@@ -469,6 +505,10 @@ void mx_rows_tier(int t, const uint8_t* w, size_t rb, int k, int r0, int r1, con
         return v != nullptr && std::atoi(v) == 0;
     }();
     if (!ppc_off && k % 256 == 0) {
+        if (n == 1) {
+            rows_q_ppc1(w, rb, k, r0, r1, act[0], y[0]);
+            return;
+        }
         for (int i0 = 0; i0 < n; i0 += kMxCpuMaxN)
             rows_q_ppc(w, rb, k, r0, r1, act + i0, std::min(kMxCpuMaxN, n - i0), y + i0);
         return;

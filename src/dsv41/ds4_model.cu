@@ -8670,7 +8670,10 @@ struct Model::Impl {
             }
             for (const Ent& en : hot) hold.wait_expert(en.e);   // (done reading: only the bookkeeping)
             if (!hot.empty()) cpu_experts_mx(l, x, hot, ldx, nullptr);
-            // the ones that came in meanwhile first, then the rest in the order they land
+            // the ones that came in meanwhile first, then the rest in the order they land.  DS4_MISS_BATCH=1 (default):
+            // when a read lands, compute it with every other cold entry that is ready at that moment (one call's
+            // parallelism instead of one entry a call); DS4_MISS_BATCH=0 keeps the old one-entry calls.
+            static const bool batch_cold = std::getenv("DS4_MISS_BATCH") == nullptr || std::atoi(std::getenv("DS4_MISS_BATCH")) != 0;
             std::vector<char> done(cold.size(), 0);
             for (size_t left = cold.size(); left > 0;) {
                 size_t pick = cold.size();
@@ -8686,10 +8689,19 @@ struct Model::Impl {
                             break;
                         }
                 hold.wait_expert(cold[pick].e);
-                std::vector<Ent> one(1, cold[pick]);
-                cpu_experts_mx(l, x, one, ldx, nullptr);
+                std::vector<Ent> todo(1, cold[pick]);
                 done[pick] = 1;
-                --left;
+                size_t ntodo = 1;
+                if (batch_cold) {
+                    for (size_t i = 0; i < cold.size(); ++i)
+                        if (!done[i] && hold.ready(cold[i].e)) {
+                            todo.push_back(cold[i]);
+                            done[i] = 1;
+                            ++ntodo;
+                        }
+                }
+                cpu_experts_mx(l, x, todo, ldx, nullptr);
+                left -= ntodo;
             }
             return;
         }
