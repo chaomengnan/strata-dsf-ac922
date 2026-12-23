@@ -230,6 +230,24 @@ static int g_spec_depth = 64;   // --dspark-depth: at most this many drafts a ro
 static std::vector<float> g_round_conf;
 static int g_round_nd = 0;
 
+// 2026-12 optimization: always verify the first draft even below the per-draft confidence floor (it is still
+// verified exactly, so the output is unchanged), and do not force a cool-down plain round after an empty draft.
+// Both can be restored for A/B with STRATA_DS4_DSPARK_FIRST=0 / STRATA_DS4_DSPARK_COOL=1.
+static bool dspark_first_always() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DS4_DSPARK_FIRST");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+static bool dspark_cool_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DS4_DSPARK_COOL");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // The drafts' cut on the product of their confidences (DeepInfer's cumulative rule): a draft is verified while the chance
 // that it and every draft before it are kept stays at least this - a long window whose later drafts are likely lost is
 // not verified whole.  STRATA_DS4_DSPARK_CUM=F, a request's dspark_cum key; 0: off, only the floor on each draft's own
@@ -302,9 +320,19 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         int keep = 0;
         if (cum_min < 0) cum_min = dspark_cum_default(m);
         float cum = 1.0f;
-        while (keep < (int) drafts.size() && keep < room - 1 && keep < g_spec_depth && conf[(size_t) keep] >= conf_min &&
-               (cum *= conf[(size_t) keep]) >= cum_min)
-            ++keep;
+        const bool first_always = dspark_first_always();
+        while (keep < (int) drafts.size() && keep < room - 1 && keep < g_spec_depth) {
+            const float cf = conf[(size_t) keep];
+            if (keep == 0 && first_always) {   // always verify at least the first draft (exact verify; no empty round)
+                cum *= cf;
+                ++keep;
+                continue;
+            }
+            if (cf >= conf_min && (cum *= cf) >= cum_min)
+                ++keep;
+            else
+                break;
+        }
         if (keep > 0) {
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
@@ -1457,7 +1485,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 d_off += off;
                 d_acc += acc;
-                cool = try_spec && off == 0;
+                cool = dspark_cool_enabled() && try_spec && off == 0;
                 std::reverse(got.begin(), got.end());
                 dump_rows();
             }
@@ -1649,7 +1677,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else {
                 a.d_off += off;
                 a.d_acc += acc;
-                a.cool = try_spec && off == 0;
+                a.cool = dspark_cool_enabled() && try_spec && off == 0;
                 std::reverse(a.got.begin(), a.got.end());
                 a.tok = a.got.back();
                 a.got.pop_back();
@@ -1729,7 +1757,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         penalties(a.r);
                         a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
                                                a.counter++);
-                        a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
+                        a.cool = dspark_cool_enabled() && tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
                     }
             } else {
                 std::vector<std::vector<int>> rows((size_t) nn);
@@ -1757,7 +1785,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         a.counter += (unsigned long long) acc + 1;
                         a.d_off += (long long) d.size();
                         a.d_acc += acc;
-                        a.cool = tried[(size_t) i] && d.empty();
+                        a.cool = dspark_cool_enabled() && tried[(size_t) i] && d.empty();
                         a.got.assign(d.begin(), d.begin() + acc);
                         a.got.push_back(next);
                         std::reverse(a.got.begin(), a.got.end());
@@ -2759,7 +2787,7 @@ int main(int argc, char** argv) {
                 d_off += off;
                 d_acc += acc;
                 ++rounds;
-                cool = try_spec && off == 0;
+                cool = dspark_cool_enabled() && try_spec && off == 0;
                 std::reverse(got.begin(), got.end());
             }
             tok = got.back();

@@ -2973,14 +2973,13 @@ struct Model::Impl {
             avail_sum += avail[gi];
         }
         double need_sum = (double) head_b;
-        for (const Layer& l : L) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
+        for (const Layer& l : L)
+            if (!l.mtp) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
         {
             // contiguous layer ranges, each group's share of the total by its free memory
             size_t d = 0;
             double cum = 0, target = avail[0] / avail_sum * need_sum;
-            std::vector<Layer*> order;   // the drafter's blocks first (the first GPU), then the trunk's layers
-            for (Layer& l : L)
-                if (l.mtp) order.push_back(&l);
+            std::vector<Layer*> order;   // the trunk's layers; the drafter's blocks stay with the last group
             for (Layer& l : L)
                 if (!l.mtp) order.push_back(&l);
             for (Layer* lp : order) {
@@ -3008,7 +3007,7 @@ struct Model::Impl {
                     cap[(size_t) gi] = mn * nm;
                 }
                 for (const Layer& l : L)
-                    if (l.mtp) cap[0] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                    if (l.mtp) cap[(size_t) G - 1] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
                 cap[(size_t) G - 1] -= (double) head_b;
                 std::vector<double> pe(NL + 1, 0.0), pd(NL + 1, 0.0);   // prefix sums: experts, dense
                 for (int il = 0; il < NL; ++il) {
@@ -3053,6 +3052,8 @@ struct Model::Impl {
                     for (int j = 0; j < n[gi] && il < g.nl; ++j) L[(size_t) il++].grp = (int) gi;
                 for (; il < g.nl; ++il) L[(size_t) il].grp = (int) groups.size() - 1;
             }
+            for (Layer& l : L)
+                if (l.mtp) l.grp = (int) groups.size() - 1;   // drafter blocks with the last group / output head (32G V100)
             for (Layer& l : L) {
                 l.dev = groups[(size_t) l.grp].mem[0];
                 l.nm = l.mtp ? 1 : (int) groups[(size_t) l.grp].mem.size();   // (the drafter's blocks: on the lead alone)
@@ -7767,7 +7768,10 @@ struct Model::Impl {
             }
         }
         const double t0 = now_ms();
-        Dev& d = devs[0];
+        size_t vdi = 0;
+        for (size_t i = 1; i < devs.size(); ++i)
+            if (devs[i].total > devs[vdi].total) vdi = i;
+        Dev& d = devs[vdi];
         // the tower's tensors as BF16: the checkpoint's own, or a GGUF's mmproj (F32 norms / biases / marker rows, which
         // came from BF16, converted back exactly; mlp.w1 as the two files' gate and up, the halves of its rows)
         auto read = [this](const std::string& n, std::vector<int64_t>& shape, void* dst) {
@@ -8937,8 +8941,24 @@ struct Model::Impl {
     void swap_in_mx(Layer& l, Swap& sw, SwapBufs& B) {
         uint8_t *sw_a = B.a, *sw_b = B.b, *sw_h = B.h;   // (this thread's)
         const std::vector<cudaStream_t>& copy_st = B.st;
-        bool ok = copy_mode ? read_mx(l, sw.in, sw_a) : read_mx_file(l, sw.in, sw_a);   // (a copy holds its slot till
-                                                                                          // this swap's switch)
+        // 2026-12 optimization: if the incoming CPU-lane expert is already in the RAM store, copy its matrices from RAM
+        // instead of reading the whole expert back from the NVMe file (the store held it all along; swap-in used to
+        // bypass the store and read ~8 MB from disk per swap).  DS4_STORE_SWAP_IN=0 restores the old file read.
+        static const bool store_swap_in = [] {
+            const char* v = std::getenv("DS4_STORE_SWAP_IN");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        int st_slot = -1;
+        if (store_swap_in && store && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && store->covers(l.il))
+            st_slot = store->pin_ready(l.il, sw.in);
+        bool ok;
+        if (st_slot >= 0) {
+            for (int r = 0; r < 3; ++r) std::memcpy(sw_a + l.lay.trellis[r], store->mat(st_slot, r), mx_part_bytes(l, r));
+            ok = true;
+        } else {
+            ok = copy_mode ? read_mx(l, sw.in, sw_a) : read_mx_file(l, sw.in, sw_a);   // (a copy holds its slot till
+                                                                                       // this swap's switch)
+        }
         for (int m = 0; m < l.nm && ok; ++m) {
             const Layer& x = member(l, m);
             cudaSetDevice(devs[(size_t) x.dev].id);
@@ -8947,6 +8967,11 @@ struct Model::Impl {
             ok = cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(l)), l.nm > 1 ? sw_h : sw_a, unit(l),
                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                  cudaStreamSynchronize(cs) == cudaSuccess;
+        }
+        if (st_slot >= 0) {
+            std::vector<char> sok(1, 1);
+            const int ein = sw.in;
+            store->release(l.il, &ein, 1, sok);
         }
         if (sw.ram >= 0) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
             bool got = ok;
@@ -14785,7 +14810,7 @@ struct Model::Impl {
             ds4_metal_kick();   // (the VRAM experts run on the GPU while the CPU lane works)
             ds4_busy_begin();   // (and the GPU is kept out of its idle clocks until the lane is done)
 #endif
-            static const bool skip_cpu = ds4_dbg("DS4_SKIP_CPU");   // (timing only: the CPU lane's experts left out)
+            static const bool skip_cpu = std::getenv("DS4_SKIP_CPU") != nullptr && std::getenv("DS4_SKIP_CPU")[0] != '0';   // (timing only: the CPU lane's experts left out; env honored on CUDA too)
             if (!skip_cpu) cpu_experts(l, h_x, ents);
             else if (ds4_dbg("DS4_FAKE_CPU_US")) std::this_thread::sleep_for(std::chrono::microseconds(std::atoi(std::getenv("DS4_FAKE_CPU_US"))));   // (timing only)
 #if defined(STRATA_METAL)
