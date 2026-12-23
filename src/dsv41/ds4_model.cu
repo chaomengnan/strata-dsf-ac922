@@ -80,6 +80,9 @@ extern "C" void ds4_busy_end();
 #endif
 
 namespace strata::ds4 {
+// Optional T>1 win_experts stage-profile bridge (DS4_PROF_ALL_T): set by layer(), called from ds4_gguf.cu's win_experts.
+thread_local void (*g_ds4_prof_cb)(void*, int) = nullptr;
+thread_local void* g_ds4_prof_ctx = nullptr;
 namespace x3 = strata::dsv41k::exl3;
 namespace kc = strata::dsv41k::cpu;
 namespace gf = strata::dsv41k::glmf;
@@ -641,7 +644,8 @@ struct Dev {
     uint16_t *emb_rows = nullptr, *ext = nullptr;   // the window's embedding rows; the window attention's rows
     AttnScratch attn_scr;   // a few queries' selected compressed rows decoded (sparse_attn)
     // the hand-off to the next device through pinned host memory (these cards copy peer to peer only through the
-    // driver's staging, ~1.7 ms a copy): h | pre | topk | cand
+    // driver's staging, ~1.7 ms a copy): h | pre | topk | cand.  P2P handoffs (STRATA_DS4_P2P_HANDOFF=1) copy
+    // h/pre/topk/cand directly into the next device's buffers over the same-island NVLink2 when peer access is on.
     uint8_t* bounce = nullptr;
     cudaEvent_t ev_out = nullptr;
     float* tap = nullptr;   // a window's stream means before a DSpark target layer
@@ -1312,6 +1316,9 @@ struct Model::Impl {
     std::thread service;
     std::atomic<bool> quit{false};
     std::thread store_bg;   // the RAM store's fill beyond the first 48 GB, read after the model is ready (preload_store)
+    // STRATA_DS4_P2P_HANDOFF: adjacent same-island GPUs (0-1,1-2,3-4,4-5) use direct cudaMemcpyPeerAsync handoffs
+    std::vector<std::vector<char>> p2p_ok;
+    bool p2p_handoff_on = false;
 #if defined(STRATA_METAL)
     // (the async decode has the GPU wait on flags the CPU lane sets while it runs: the Metal queue cannot be waited on in the
     // middle of a command buffer, so a decode step takes the host-routed path, as the prompt windows do)
@@ -1658,6 +1665,8 @@ struct Model::Impl {
     // attention, after the routing and the shared expert, after the experts' gate / up, after the wait for the CPU
     // lane, after the down pass and the post - read after the token's sync, each the time since the mark before it
     bool prof_on = std::getenv("DS4_PROF") != nullptr;
+    // 2026-12 optimization: DS4_PROF_ALL_T=1 lets the decode profiler cover T>1 verify windows too (otherwise T==1 only).
+    const bool prof_all_t = std::getenv("DS4_PROF_ALL_T") != nullptr;
     // DS4_PRED_DUMP=file (predictor data, the chunked prompt path): per layer and chunk u8 layer, u16 T, T x 384 fp16 router
     // logits, T x 256 fp16 projection of the router input.  DS4_XIN_DUMP=file (expert similarity inputs): u8 layer, u16 T,
     // T x D fp32 router inputs, the first DS4_XIN_N (1024) tokens of each layer.
@@ -1675,7 +1684,8 @@ struct Model::Impl {
     std::vector<ProfMark> prof_marks;
     std::vector<std::vector<cudaEvent_t>> prof_pool;   // CUDA events belong to the device that created them
     bool prof_failed = false;
-    bool prof_window = false;   // (decode windows only: T == 1)
+    bool prof_window = false;   // (decode windows: T == 1, or any T with DS4_PROF_ALL_T=1)
+    int prof_di = 0;            // (win_experts profile bridge: this layer's device index)
     const bool prof_sync_on = std::getenv("DS4_PROF_SYNC") != nullptr;
     double prof_sync_t = 0;     // DS4_PROF_SYNC: the host clock at the last mark
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
@@ -1782,7 +1792,7 @@ struct Model::Impl {
         std::lock_guard<std::mutex> lk(prof_mu);
         const bool chunk_sample = prof_chunk;
         bool sample_ok = !prof_failed;
-        double sample_ms[6] = {};
+        double sample_ms[9] = {};
         std::vector<std::pair<int, cudaEvent_t>> last;
         int current_dev = -1;
         if (sample_ok) {
@@ -1821,7 +1831,7 @@ struct Model::Impl {
         }
         if (sample_ok) {
             double* total = chunk_sample ? cprof_ms : st.prof_ms;
-            const int stages = chunk_sample ? 4 : 6;
+            const int stages = chunk_sample ? 4 : 9;
             for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
             for (const ProfMark& m : prof_marks) prof_pool[(size_t) m.dev].push_back(m.ev);
             prof_marks.clear();
@@ -3260,6 +3270,32 @@ struct Model::Impl {
                 if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
                     return false;
             }
+        }
+        // 2026-12 optimization Task 1.2: enable direct peer access for adjacent GPUs on the same NVLink2 island
+        // (0-1, 1-2 on Node0; 3-4, 4-5 on Node8). The cross-island 2->3 hop stays on the host bounce path.
+        p2p_ok.assign(devs.size(), std::vector<char>(devs.size(), 0));
+        p2p_handoff_on = [] {
+            const char* v = std::getenv("STRATA_DS4_P2P_HANDOFF");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        if (p2p_handoff_on) {
+            int n_p2p = 0;
+            for (size_t i = 0; i < devs.size(); ++i)
+                for (size_t j = 0; j < devs.size(); ++j) {
+                    if (i == j) continue;
+                    const int ai = devs[i].id, bj = devs[j].id;
+                    if (std::abs(ai - bj) != 1 || (ai / 3) != (bj / 3)) continue;   // same island, adjacent stage
+                    cudaSetDevice(ai);
+                    int can = 0;
+                    if (cudaDeviceCanAccessPeer(&can, ai, bj) != cudaSuccess) { cudaGetLastError(); continue; }
+                    if (!can) continue;
+                    cudaError_t e = cudaDeviceEnablePeerAccess(bj, 0);
+                    if (e == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e = cudaSuccess; }
+                    if (e == cudaSuccess) { p2p_ok[i][j] = 1; ++n_p2p; }
+                    else cudaGetLastError();
+                }
+            if (o.verbose)
+                std::fprintf(stderr, "ds4: P2P handoff: %d adjacent same-island peer links enabled (STRATA_DS4_P2P_HANDOFF)\n", n_p2p);
         }
         for (Src& sr : srcs) {
             if (sr.remote && (!hmap(sr.x_stage, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag, 32, err)))
@@ -11233,6 +11269,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err) {
+        prof_window = false;   // (the drafter's MTP layers are not part of the verify-window GPU profile)
         out.clear();
         conf.clear();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
@@ -13803,7 +13840,7 @@ struct Model::Impl {
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
         plan_window(p0, T, wplan);
-        prof_window = prof_on && T == 1;
+        prof_window = prof_on && (T == 1 || prof_all_t);
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {
@@ -13872,18 +13909,39 @@ struct Model::Impl {
                 cudaSetDevice(a.id);
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                              nc = (size_t) T * cand_stride() * 4;
-                uint8_t* bb = a.bounce;
-                CK(cudaMemcpyAsync(bb, a.h, nh, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh + np, a.topk, nk, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh + np + nk, a.cand, nc, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
-                CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, bb, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
+                const bool use_p2p = cur >= 0 && l.dev >= 0 && cur < (int) p2p_ok.size() && l.dev < (int) p2p_ok.size() &&
+                                     p2p_ok[(size_t) cur][(size_t) l.dev] != 0;
+                if (use_p2p) {
+                    // Task 1.2: same-island NVLink2 direct peer copy into the next GPU's activation buffers
+                    cudaSetDevice(a.id);
+                    prof_mark(a, 6);
+                    CK(cudaMemcpyPeerAsync(b.h, b.id, a.h, a.id, nh, a.st));
+                    CK(cudaMemcpyPeerAsync(b.pre, b.id, a.pre, a.id, np, a.st));
+                    CK(cudaMemcpyPeerAsync(b.topk, b.id, a.topk, a.id, nk, a.st));
+                    CK(cudaMemcpyPeerAsync(b.cand, b.id, a.cand, a.id, nc, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    prof_mark(a, 7);
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                    prof_mark(b, 6);
+                } else {
+                    uint8_t* bb = a.bounce;
+                    prof_mark(a, 6);
+                    CK(cudaMemcpyAsync(bb, a.h, nh, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(bb + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(bb + nh + np, a.topk, nk, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(bb + nh + np + nk, a.cand, nc, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    prof_mark(a, 7);
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                    prof_mark(b, 6);
+                    CK(cudaMemcpyAsync(b.h, bb, nh, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
+                    prof_mark(b, 7);
+                }
                 cur = l.dev;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
@@ -13972,7 +14030,9 @@ struct Model::Impl {
                     init_pre(d.pre, T, s);
                 } else {
                     const Dev& a = devs[(size_t) L[(size_t) il - 1].dev];
+                    prof_mark(d, 6);
                     xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s);
+                    prof_mark(d, 7);
                 }
             }
             // the compressed KV / index keys another group's source layer wrote this window
@@ -14005,7 +14065,11 @@ struct Model::Impl {
             if (!layer(L0, mi, p0, T, wp, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-            if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
+            if (last && mi == 0 && il + 1 < g.nl) {
+                prof_mark(d, 6);
+                xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
+                prof_mark(d, 7);
+            }
         }
         if (d.grp == devs[(size_t) head_dev].grp) return head_rows_dev(di, T, err);
         return true;
@@ -14643,7 +14707,21 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                if (prof_window) {   // DS4_PROF_ALL_T: stage marks inside win_experts (gate/up, down, CPU-lane wait)
+                    prof_di = l.dev;
+                    g_ds4_prof_ctx = this;
+                    g_ds4_prof_cb = [](void* c, int st) {
+                        Impl* self = (Impl*) c;
+                        self->prof_mark(self->devs[(size_t) self->prof_di], st);
+                    };
+                } else {
+                    g_ds4_prof_cb = nullptr;
+                    g_ds4_prof_ctx = nullptr;
+                }
+                const bool win_ok = lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s);
+                g_ds4_prof_cb = nullptr;
+                g_ds4_prof_ctx = nullptr;
+                if (!win_ok) {
                     err = "exl3 win_experts failed";
                     return false;
                 }

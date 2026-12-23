@@ -2877,15 +2877,19 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "%s\n", rk.c_str());
     }
-    if (s.prof_tokens > s0.prof_tokens) {   // DS4_PROF
+    if (s.prof_tokens > s0.prof_tokens) {   // DS4_PROF (with DS4_PROF_ALL_T=1: one sample a decode window, any T)
         const double pt = (double) (s.prof_tokens - s0.prof_tokens);
         double sum = 0;
-        for (int i = 0; i < 6; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pt;
-        std::fprintf(stderr, "GPU per token (DS4_PROF): %.2f ms - between layers %.2f, attention %.2f, routing + shared "
-                             "expert %.2f, experts gate/up %.2f, waiting for the CPU lane %.2f, down + post %.2f\n", sum,
-                     (s.prof_ms[0] - s0.prof_ms[0]) / pt, (s.prof_ms[1] - s0.prof_ms[1]) / pt,
+        for (int i = 0; i < 9; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pt;
+        std::fprintf(stderr, "GPU per window (DS4_PROF, %lld windows): %.2f ms - between layers %.2f, attention %.2f, "
+                             "routing + shared expert %.2f, experts gate/up %.2f, experts down %.2f, waiting for the CPU lane "
+                             "%.2f, combine + post %.2f, handoff gap %.2f, handoff wait/copy %.2f\n",
+                     (long long) (s.prof_tokens - s0.prof_tokens),
+                     sum, (s.prof_ms[0] - s0.prof_ms[0]) / pt, (s.prof_ms[1] - s0.prof_ms[1]) / pt,
                      (s.prof_ms[2] - s0.prof_ms[2]) / pt, (s.prof_ms[3] - s0.prof_ms[3]) / pt,
-                     (s.prof_ms[4] - s0.prof_ms[4]) / pt, (s.prof_ms[5] - s0.prof_ms[5]) / pt);
+                     (s.prof_ms[8] - s0.prof_ms[8]) / pt, (s.prof_ms[4] - s0.prof_ms[4]) / pt,
+                     (s.prof_ms[5] - s0.prof_ms[5]) / pt, (s.prof_ms[6] - s0.prof_ms[6]) / pt,
+                     (s.prof_ms[7] - s0.prof_ms[7]) / pt);
     }
     if (df != nullptr) std::fclose(df);
     m.save_profile();

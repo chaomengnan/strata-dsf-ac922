@@ -26,6 +26,10 @@
 #include <mutex>
 #include <unordered_map>
 
+namespace strata::ds4 {
+extern thread_local void (*g_ds4_prof_cb)(void*, int);
+extern thread_local void* g_ds4_prof_ctx;
+}
 namespace strata::ds4::gguf {
 namespace {
 
@@ -1594,6 +1598,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     } else {
         iq::gate_up(ia, groups, a.T, s);
     }
+    if (g_ds4_prof_cb) g_ds4_prof_cb(g_ds4_prof_ctx, 3);
     (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);   // (rows of picks not on the device: unused)
     if (mx_d) {
 #if defined(STRATA_METAL)
@@ -1605,10 +1610,12 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     } else {
         iq::down(ia, groups, a.T, s);
     }
+    if (g_ds4_prof_cb) g_ds4_prof_cb(g_ds4_prof_ctx, 8);
 #if !defined(STRATA_METAL)
     // (this port's dispatches are synchronous and nothing is published to wait for: ds4_kernels.cu's wait_seq)
     if (a.wait_ptr != nullptr) strata_ds4_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
 #endif
+    if (g_ds4_prof_cb) g_ds4_prof_cb(g_ds4_prof_ctx, 4);
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;
