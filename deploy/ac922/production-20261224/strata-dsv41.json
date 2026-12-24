@@ -1,0 +1,70 @@
+{
+ "exe": "/home/cloud/projects/strata-dsf-latest/build-dsv41/strata-dsv41",
+ "args": [
+  "--pack",
+  "/home/cloud/models/pack-1214",
+  "--gpus",
+  "0,1,2,3,4,5",
+  "--max-context",
+  "1048576",
+  "--eos",
+  "1",
+  "--vision",
+  "on",
+  "--vision-resident",
+  "--dspark",
+  "on",
+  "--dspark-conf",
+  "0.65",
+  "--dspark-block",
+  "6",
+  "--mmap-experts",
+  "on",
+  "--reserve-mib",
+  "512",
+  "--ssd-cache",
+  "100"
+ ],
+ "cwd": "/home/cloud/projects/strata-dsf-latest",
+ "tokenizer": "/home/cloud/models/pack-1214/tokenizer",
+ "model_name": "deepseek-v4.1-flash",
+ "arch": "deepseek41",
+ "log": "/home/cloud/projects/strata-dsf-latest/strata-dsv41.log",
+ "lib_dirs": [
+  "/usr/local/cuda-12.4/lib64"
+ ],
+ "port": 8080,
+ "engine_ready_s": 3600,
+ "gpu": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "gpus_asked": true,
+ "host": "0.0.0.0",
+ "api_key": "REPLACE_WITH_YOUR_API_KEY",
+ "billing": {
+  "currency": "CNY",
+  "input_cache_hit_per_million": 0.04,
+  "input_cache_miss_per_million": 2.0,
+  "output_per_million": 8.0
+ },
+ "env": {
+  "STRATA_DS4_RAM_SKIP_W": "0.10",
+  "STRATA_DS4_DISK_SKIP_W": "0.20",
+  "STRATA_DS4_SLOT_KEEP": "1",
+  "STRATA_DS4_SLOT_CAP": "8",
+  "STRATA_DS4_SLOT_DIR": "/home/cloud/projects/strata-dsf-latest/ds4-slots",
+  "STRATA_DS4_SLOT_GB": "8",
+  "DS4_ATTN_SLAB": "0",
+  "DS4_CACHE_MARGIN": "1.1",
+  "DS4_CACHE_BONUS": "0.5",
+  "STRATA_DS4_DSPARK_FIRST": "1",
+  "STRATA_DS4_DSPARK_COOL": "0",
+  "DS4_STORE_SWAP_IN": "1",
+  "STRATA_DS4_P2P_HANDOFF": "1"
+ }
+}
